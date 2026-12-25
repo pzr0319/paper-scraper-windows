@@ -73,7 +73,7 @@
 | 1 | **网络环境** | 先展示自动检测结果作为默认：「使用检测到的 VPN/代理 / 其它 VPN 代理 / TUN 模式 / 国内直连」 |
 | 2 | **登录状态** | 「是否已在本机 Chrome 登录机构账号？」已登录自动读取 / CDP 提取 / Cookie 文件 / 先打开 Chrome 登录 / 游客 |
 | 3 | **Cookie 来源** | browser_cookie3 磁盘优先（推荐）/ CDP 提取（含 session）/ 手动 Cookie JSON；**读取失败时询问下一步**（CDP / 文件 / 游客 / 退出），不静默切换 |
-| 4 | **搜索条件** | 搜索模式、关键词/期刊/作者/ISSN、数量、排序、年份范围、文章类型 |
+| 4 | **搜索条件** | 搜索模式、关键词/期刊/作者/ISSN、数量、排序标准（`relevance` 相关度 / `date` 最新优先 / `date-asc` 最早优先）、年份范围、文章类型 |
 | 5 | **下载优先级** | 推荐：PDF 优先、失败回退信息表格；或仅信息表格 / 仅 PDF / 自定义 |
 | 6 | **信息表格格式** | `xlsx`（默认）/ `csv` / `json` / `all` |
 | 7 | **下载位置** | 默认建议 = 启动目录 `cwd`，可输入自定义路径（使用者指定优先级最高） |
@@ -430,7 +430,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 | `--issn` | 期刊 ISSN |
 | `-n`, `--count` | 最大抓取数量（默认 50） |
 | `--date` | 年份范围，如 `2020-2024` |
-| `--sort` | 排序：`relevance`（默认）/ `date` |
+| `--sort` | 排序标准：`relevance`（默认，相关度）/ `date`（最新优先，新→旧）/ `date-asc`（最早优先，旧→新；ScienceDirect 接口不支持，脚本会拒绝并告知原因） |
 | `--type` | 文章类型：`FLA` / `REV` / `SCO` 等 |
 | `--open-access` | 仅抓取开放获取文章 |
 | `--browser-cookies` | 自动从本机 Chrome 读取 Cookie（失败时降级 CDP 提取） |
@@ -452,6 +452,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 |------|------|
 | `query` | 搜索关键词（位置参数，默认 `enterprise digital transformation`） |
 | `count` | 最大抓取数量（位置参数，默认 3） |
+| `--sort` | 排序标准：`relevance`（默认）/ `date`（最新优先）/ `date-asc`（最早优先，ScienceDirect 接口不支持，会被拒绝） |
 | `--download-pdfs` | 搜索后下载 PDF |
 | `-o`, `--output` | 输出目录（默认：启动命令时的当前目录） |
 
@@ -466,6 +467,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 | `-i`, `--issue` | 期号（toc 模式） |
 | `--author` | 作者姓名（advanced 模式） |
 | `--date` | 年份范围，如 `2020-2024` |
+| `--sort` | 排序标准（仅 keyword / advanced 模式）：`relevance`（默认，相关度）/ `date`（最新优先）/ `date-asc`（最早优先） |
 | `-n`, `--count` | 最大抓取数量（默认 100） |
 | `--chrome-login` | ★ 弹出 Chrome 手动登录（最推荐） |
 | `--browser-cookies` | 从本机 Chrome 读取 Cookie |
@@ -482,6 +484,8 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 
 - **需要机构订阅权限**才能下载完整 PDF。开放获取文章无需登录。TLS 和 CDP 两种方法都依赖你现有的 Chrome 登录状态。
 - **在中国大陆**，`curl_cffi` 搜索/token 获取常被 GFW + Cloudflare 拦截；`scripts/sd_scraper.py` 会自动降级到 CDP 搜索，也可用 `--proxy` 指定本地代理或使用 `scripts/cdp_scraper.py`。
+- **排序标准**：支持相关度（`--sort relevance`）、最新优先（`--sort date`）、最早优先（`--sort date-asc`）；脚本会在平台排序后按日期做本地确定性排序，确保顺序符合所选标准。
+- **接口不支持时拒绝**：ScienceDirect 搜索接口只支持相关度与最新优先，传 `--sort date-asc` 会被拒绝并提示原因；INFORMS 的 `journal` / `toc` 模式不支持排序。不会静默改回默认排序。
 - **请求限速**：脚本在每次请求之间加入随机延迟（默认 2–5 秒），请勿降低此数值。
 - **跨平台支持**：Windows / macOS / Linux 均已适配，脚本自动检测操作系统选择正确的 Chrome 路径。
 - **Cookie 有时效性**：Session Cookie 通常几天到几周后过期。遇到 403 错误时重新登录即可。

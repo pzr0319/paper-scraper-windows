@@ -56,7 +56,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    python "<skill_dir>/scripts/doctor.py"
    ```
    检查 Python、必需/可选依赖、7 个核心脚本、Chrome、网络与 Cookie 数量。缺依赖时会说明并征得同意后运行 `python "<skill_dir>/scripts/setup_env.py" --yes` 安装；若 Chrome 未登录机构账号会引导先登录。
-2. **对话中询问使用者**（不静默采用默认值，已说过的项不重复问）：
+2. **先询问「文献查找要求」再搜索**（未得到使用者明确回答前不得执行搜索；不静默采用默认值，已说过的项不重复问）——必须确认关键词/检索主题（不得预设示例关键词）、平台、数量、排序标准等：
 
    | # | 询问项 | 推荐默认 |
    |---|--------|---------|
@@ -64,19 +64,29 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    | 2 | 登录状态 | 是否已在本机 Chrome 登录机构账号 |
    | 3 | Cookie 来源 | ScienceDirect：browser_cookie3 读 Chrome 磁盘（失败走 CDP）；INFORMS：`--chrome-login` |
    | 4 | 网络环境 | 自动检测到的 VPN / 代理 |
-   | 5 | 搜索条件 | 模式、关键词 / 期刊 / 作者 / ISSN、数量、排序、年份、文章类型、是否仅开放获取 |
+   | 5 | 搜索条件（必问） | **关键词/检索主题（不得预设）**、模式、期刊 / 作者 / ISSN、数量、**排序标准**（相关度 `relevance` / 最新优先 `date` / 最早优先 `date-asc`）、年份、文章类型、是否仅开放获取 |
    | 6 | 下载优先级 | PDF 优先，失败回退信息表格（可选仅信息表格 / 仅 PDF） |
    | 7 | 信息表格格式 | ScienceDirect 默认 `xlsx`（可 `csv` / `json` / `all`）；INFORMS 默认 `csv` |
    | 8 | 下载位置 | 启动命令时的当前目录，可指定任意目录 |
    | 9 | 输出文件名 | 带时间戳（仅 ScienceDirect 支持 `--filename`） |
+
+   **排序标准与不支持时的驳回：**
+
+   | 排序标准 | `--sort` 参数 | ScienceDirect | INFORMS（仅 keyword / advanced） |
+   |---|---|---|---|
+   | 相关度 | `relevance` | ✅ | ✅ |
+   | 最新优先（新→旧） | `date` | ✅ | ✅ |
+   | 最早优先（旧→新） | `date-asc` | ❌ 接口不支持，脚本会拒绝并说明原因 | ✅ |
+
+   脚本会按所选标准在本地再次排序；若使用者要求的排序标准或筛选条件不被平台接口支持（如 ScienceDirect 的最早优先 `date-asc`、INFORMS 的 `journal` / `toc` 模式排序），必须先驳回并告知原因，请使用者改选，不得静默替换。面向使用者必须询问；开发者自测 / 自动化测试可直接传参调用，不走对话询问。
 
 3. **执行**：把回答转成命令行参数，调用 `scripts/` 下的抓取脚本（不使用 `--interactive`）。
 4. **汇报**：根据结尾总结行（`完成！成果类型：` / `[CSV] 已保存 →` 等）明确告知拿到 PDF 还是仅信息表格、实际文件路径与失败原因建议。
 
 ### 支持平台与能力
 
-- **ScienceDirect**（`scripts/sd_scraper.py` / `scripts/sd_scraper_en.py`）：6 种检索模式（keyword / journal / journal_keyword / author / issn / advanced），Cookie 磁盘读取与 CDP 降级，TLS 搜索失败自动降级 CDP 搜索，4 级 PDF 降级链，信息表格在 PDF 下载之前保存。
-- **INFORMS PubsOnLine**（`scripts/informs_scraper.py` / `scripts/informs_scraper_en.py`）：keyword / journal / toc / advanced 模式，HTML 解析（`bs4` + `lxml`），`--chrome-login` / `--browser-cookies` / `--cookies-file`，403 时自动回退 CDP 请求。
+- **ScienceDirect**（`scripts/sd_scraper.py` / `scripts/sd_scraper_en.py`）：6 种检索模式（keyword / journal / journal_keyword / author / issn / advanced），Cookie 磁盘读取与 CDP 降级，TLS 搜索失败自动降级 CDP 搜索（保留排序标准），4 级 PDF 降级链，信息表格在 PDF 下载之前保存，排序支持相关度 / 最新优先（最早优先会被拒绝）。
+- **INFORMS PubsOnLine**（`scripts/informs_scraper.py` / `scripts/informs_scraper_en.py`）：keyword / journal / toc / advanced 模式，HTML 解析（`bs4` + `lxml`），`--chrome-login` / `--browser-cookies` / `--cookies-file`，403 时自动回退 CDP 请求，keyword / advanced 支持相关度 / 最新优先 / 最早优先排序。
 - **独立 CDP 工具**：`scripts/cdp_scraper.py`、`scripts/cdp_search.py`、`scripts/extract_cookies_cdp.py`。
 - **仅本地交互式工具**：不支持 Claude 网页端 / 手机端。
 

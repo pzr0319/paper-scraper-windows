@@ -565,6 +565,44 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
 # Core scraper class
 # ──────────────────────────────────────────────────────────────────────────────
 
+_SORT_CHOICES = ("relevance", "date", "date-asc")
+
+
+def _date_sort_key(article):
+    """Return a sortable date key (prefer YYYY-MM-DD, fallback to YYYY)."""
+    date = str(article.get("date") or "").strip()
+    if date:
+        return date
+    year = str(article.get("year") or "").strip()
+    return f"{year}-00-00" if year else ""
+
+
+def _sort_results(results, sort_by):
+    """Deterministic local sort using the user's requested criterion.
+
+    - relevance: keep platform relevance order
+    - date: newest first
+    - date-asc: oldest first
+    """
+    if sort_by not in ("date", "date-asc"):
+        return results
+    reverse = sort_by == "date"
+    dated = [r for r in results if _date_sort_key(r)]
+    undated = [r for r in results if not _date_sort_key(r)]
+    dated.sort(key=_date_sort_key, reverse=reverse)
+    return dated + undated
+
+
+def _reject_unsupported_sort(sort_by):
+    """Reject sort criteria unsupported by the ScienceDirect API."""
+    if sort_by == "date-asc":
+        print("[Error] ScienceDirect's search API does not support sorting by "
+              "oldest first (date-asc): only relevance and newest first (date) are supported. "
+              "Please use --sort relevance or --sort date.")
+        return True
+    return False
+
+
 class ScienceDirectScraper:
     BASE_URL = "https://www.sciencedirect.com"
     SEARCH_API = "https://www.sciencedirect.com/search/api"
@@ -700,6 +738,10 @@ class ScienceDirectScraper:
         per_page = 25
         total_known = None
 
+        # Reject sort criteria not supported by the platform API (explain, never substitute)
+        if _reject_unsupported_sort(params.get("sortBy", "relevance")):
+            return results
+
         token_params = {k: v for k, v in params.items()}
         token_params["offset"] = 0
         token_params["show"] = per_page
@@ -794,7 +836,7 @@ class ScienceDirectScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, params.get("sortBy", "relevance"))
 
     def _parse_article(self, item: dict) -> dict:
         """Parse a single search result item."""
@@ -2214,6 +2256,9 @@ def interactive_mode():
     article_type = _input_optional("  Article type")
     count      = _input_int("  Max papers to fetch", 50)
     sort_raw   = input("  Sort by: relevance / date [default relevance]: ").strip()
+    if sort_raw == "date-asc":
+        _reject_unsupported_sort(sort_raw)
+        return
     sort_by    = sort_raw if sort_raw in ("relevance", "date") else "relevance"
 
     # ── Search phase: TLS first → CDP fallback ────────────────────────────────
@@ -2245,7 +2290,7 @@ def interactive_mode():
         if HAS_CDP and _ensure_chrome_for_cdp():
             search_term = query or journal or "machine learning"
             try:
-                results = cdp_search(search_term, count)
+                results = cdp_search(search_term, count, sort_by=sort_by)
                 if results:
                     print(f"  ✓ CDP search succeeded, got {len(results)} papers")
             except Exception as e:
@@ -2339,8 +2384,8 @@ Fallback strategy:
     parser.add_argument("--issn",          help="Journal ISSN")
     parser.add_argument("-n", "--count",   type=int, default=None, help="Max papers to fetch (default 50)")
     parser.add_argument("--date",          help="Year range, e.g. 2020-2024")
-    parser.add_argument("--sort",          choices=["relevance", "date"], default=None,
-                        help="Sort: relevance (default) / date")
+    parser.add_argument("--sort",          choices=["relevance", "date", "date-asc"], default=None,
+                        help="Sort: relevance (default) / date (newest first) / date-asc (oldest first; not supported by ScienceDirect API, will be rejected)")
     parser.add_argument("--type",  dest="article_type",
                         choices=["FLA", "REV", "SCO", "EDB", "ERR", "COR"],
                         help="Article type: FLA=Full Article / REV=Review / SCO=Short Comm.")
@@ -2516,9 +2561,15 @@ def main():
             sort_raw = input("  Sort by: relevance / date [default relevance]: ").strip()
         except EOFError:
             sort_raw = ""
+        if sort_raw == "date-asc":
+            _reject_unsupported_sort(sort_raw)
+            sys.exit(2)
         sort_by = sort_raw if sort_raw in ("relevance", "date") else "relevance"
     else:
         sort_by = "relevance"
+
+    if _reject_unsupported_sort(sort_by):
+        sys.exit(2)
 
     date_range = args.date
     if date_range is None and interactive_env:
@@ -2568,7 +2619,7 @@ def main():
         if HAS_CDP and _ensure_chrome_for_cdp():
             search_term = query or journal or "all"
             try:
-                results = cdp_search(search_term, count)
+                results = cdp_search(search_term, count, sort_by=sort_by)
                 if results:
                     print(f"  ✓ CDP search succeeded, got {len(results)} papers")
             except Exception as e:

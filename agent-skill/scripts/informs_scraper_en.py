@@ -169,6 +169,31 @@ else:
 # Main scraper class
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _date_sort_key(article):
+    """Return a sortable date key (prefer date, fallback to year)."""
+    date = str(article.get("date") or "").strip()
+    if date:
+        return date
+    year = str(article.get("year") or "").strip()
+    return f"{year}-00-00" if year else ""
+
+
+def _sort_results(results, sort_by):
+    """Deterministic local sort using the user's requested criterion.
+
+    - relevance: keep platform relevance order
+    - date: newest first
+    - date-asc: oldest first
+    """
+    if sort_by not in ("date", "date-asc"):
+        return results
+    reverse = sort_by == "date"
+    dated = [r for r in results if _date_sort_key(r)]
+    undated = [r for r in results if not _date_sort_key(r)]
+    dated.sort(key=_date_sort_key, reverse=reverse)
+    return dated + undated
+
+
 class INFORMSScraper:
     BASE_URL = "https://pubsonline.informs.org"
 
@@ -1027,6 +1052,10 @@ class INFORMSScraper:
                 "pageSize":  PAGE_SIZE,
             }
             if sort_by == "date":
+                # Atypon：最新优先（新 → 旧）
+                params["sortBy"] = "Most_Recent"
+            elif sort_by == "date-asc":
+                # Atypon：最早优先（旧 → 新）
                 params["sortBy"] = "Earliest_First"
             if date_range:
                 parts = date_range.split("-")
@@ -1076,7 +1105,7 @@ class INFORMSScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, sort_by)
 
     def browse_journal(self, journal_code: str, count: int = 100) -> list:
         """
@@ -1212,6 +1241,10 @@ class INFORMSScraper:
             if journal_code:
                 params["SeriesKey"] = journal_code
             if sort_by == "date":
+                # Atypon：最新优先（新 → 旧）
+                params["sortBy"] = "Most_Recent"
+            elif sort_by == "date-asc":
+                # Atypon：最早优先（旧 → 新）
                 params["sortBy"] = "Earliest_First"
             if date_range:
                 parts = date_range.split("-")
@@ -1251,7 +1284,7 @@ class INFORMSScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, sort_by)
 
     # ── Save results ──────────────────────────────────────────────────────────
 
@@ -1466,8 +1499,8 @@ Examples:
         help="Max papers to fetch (default: 100)",
     )
     p.add_argument(
-        "--sort", choices=["relevance", "date"], default="relevance",
-        help="Sort order (default: relevance)",
+        "--sort", choices=["relevance", "date", "date-asc"], default="relevance",
+        help="Sort order: relevance (default) / date (newest first) / date-asc (oldest first); keyword/advanced modes only",
     )
 
     auth = p.add_mutually_exclusive_group()
@@ -1547,6 +1580,11 @@ def _interactive_mode():
         date_range = d or None
 
     count = int(input("\nMax papers to fetch (default 100): ").strip() or "100")
+    if mode in ("keyword", "advanced"):
+        sort_raw = input("Sort by: relevance / date (newest first) / date-asc (oldest first) [default relevance]: ").strip()
+        sort_by = sort_raw if sort_raw in ("relevance", "date", "date-asc") else "relevance"
+    else:
+        sort_by = "relevance"
 
     print("\nAuthentication:")
     print("  1. Pop up Chrome for manual login (★ most reliable, full session cookies)")
@@ -1580,7 +1618,7 @@ def _interactive_mode():
         "author":             author,
         "date":               date_range,
         "count":              count,
-        "sort":               "relevance",
+        "sort":               sort_by,
         "chrome_login":       use_chrome_login,
         "browser_cookies":    use_browser_cookies,
         "member":             member_id,

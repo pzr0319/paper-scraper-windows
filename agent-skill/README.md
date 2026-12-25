@@ -56,7 +56,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    python "<skill_dir>/scripts/doctor.py"
    ```
    to check Python, required/optional dependencies, the 7 core scripts, Chrome, network and cookie counts. If dependencies are missing it explains and, after your consent, runs `python "<skill_dir>/scripts/setup_env.py" --yes` to install them; if Chrome is not signed in to your institution it guides you to sign in first.
-2. **Ask the user in chat** (never silently use defaults; never re-ask what has already been answered):
+2. **Ask the literature search requirements first, before searching** (do not run any search until the user answers; never silently use defaults; never re-ask what has already been answered) — always confirm the keywords/topic (never preset an example keyword), platform, count, sort criterion, etc.:
 
    | # | Question | Suggested default |
    |---|----------|-------------------|
@@ -64,19 +64,29 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    | 2 | Login status | Whether local Chrome is signed in to your institutional account |
    | 3 | Cookie source | ScienceDirect: browser_cookie3 reads Chrome disk (CDP on failure); INFORMS: `--chrome-login` |
    | 4 | Network | Detected VPN / proxy |
-   | 5 | Search criteria | Mode, keyword / journal / author / ISSN, count, sort, year range, article type, open-access only |
+   | 5 | Search criteria (must ask) | **Keywords/topic (never preset)**, mode, journal / author / ISSN, count, **sort criterion** (`relevance` / `date` newest first / `date-asc` oldest first), year range, article type, open-access only |
    | 6 | Download priority | PDF first, fall back to info table (or info-table-only / PDF-only) |
    | 7 | Info-table format | ScienceDirect default `xlsx` (`csv` / `json` / `all`); INFORMS default `csv` |
    | 8 | Output location | Current working directory when launched; any directory allowed |
    | 9 | Output filename | Timestamped (only ScienceDirect supports `--filename`) |
+
+   **Sort criteria and rejection of unsupported requests:**
+
+   | Sort criterion | `--sort` value | ScienceDirect | INFORMS (keyword / advanced only) |
+   |---|---|---|---|
+   | Relevance | `relevance` | ✅ | ✅ |
+   | Newest first | `date` | ✅ | ✅ |
+   | Oldest first | `date-asc` | ❌ not supported by the API — rejected with an explanation | ✅ |
+
+   Scripts additionally sort results locally by date to guarantee the requested order. If a sort criterion or filter is not supported by the platform API (e.g. oldest-first on ScienceDirect, sorting in INFORMS `journal` / `toc` modes), the request must be rejected with a clear reason and the user asked to choose a supported option — never silently substitute. End users must go through the questioning flow; developer self-tests / automated tests may call the CLI directly without it.
 
 3. **Execute**: map the answers to CLI flags and call the scraper scripts under `scripts/` (never use `--interactive`).
 4. **Report**: based on the closing summary lines (`完成！成果类型：` / `[CSV] 已保存 →` etc.), clearly tell the user whether PDFs or only an info table were obtained, the actual file paths, and advice on failure reasons.
 
 ### Supported platforms and capabilities
 
-- **ScienceDirect** (`scripts/sd_scraper.py` / `scripts/sd_scraper_en.py`): six search modes (keyword / journal / journal_keyword / author / issn / advanced), Chrome disk cookie reading with CDP fallback, automatic CDP search fallback when TLS search fails, a 4-level PDF fallback chain, and the info table saved before PDFs are downloaded.
-- **INFORMS PubsOnLine** (`scripts/informs_scraper.py` / `scripts/informs_scraper_en.py`): keyword / journal / toc / advanced modes, HTML parsing (`bs4` + `lxml`), `--chrome-login` / `--browser-cookies` / `--cookies-file`, automatic CDP fallback on 403.
+- **ScienceDirect** (`scripts/sd_scraper.py` / `scripts/sd_scraper_en.py`): six search modes (keyword / journal / journal_keyword / author / issn / advanced), Chrome disk cookie reading with CDP fallback, automatic CDP search fallback when TLS search fails (preserving the sort criterion), a 4-level PDF fallback chain, and the info table saved before PDFs are downloaded; supports relevance and newest-first sorting (oldest-first is rejected).
+- **INFORMS PubsOnLine** (`scripts/informs_scraper.py` / `scripts/informs_scraper_en.py`): keyword / journal / toc / advanced modes, HTML parsing (`bs4` + `lxml`), `--chrome-login` / `--browser-cookies` / `--cookies-file`, automatic CDP fallback on 403, and relevance / newest-first / oldest-first sorting for keyword and advanced modes.
 - **Standalone CDP tools**: `scripts/cdp_scraper.py`, `scripts/cdp_search.py`, `scripts/extract_cookies_cdp.py`.
 - **Local interactive tools only**: Claude web / mobile apps are not supported.
 

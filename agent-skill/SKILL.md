@@ -51,7 +51,25 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 
 ## 步骤 1：在对话中询问使用者（必须）
 
-**必须先问、不得静默使用默认值；用户已经说过的不要重复问。** 在对话里用中文编号列出问题，等使用者回答后再执行。表中「推荐默认」只是建议，不是替使用者做决定。
+**在开始任何搜索或执行任何抓取脚本之前，必须先向使用者询问「文献查找要求」。** 至少确认：
+
+1. **检索主题 / 关键词或检索式** —— 必须由使用者提供；**不得替使用者预设、沿用示例或默认关键词**（如不得默认用 "machine learning" / "digital transformation"）
+2. 平台、检索模式、数量、排序标准、年份范围、文章类型、是否仅开放获取等（见下表）
+3. **排序标准必须由使用者选择**（见下方「排序标准」表），并严格按所选标准传给 `--sort`
+
+**未得到使用者对检索要求的明确回答前，不得执行搜索，也不得写入任何结果文件。** 使用者未回答的项必须继续追问，不能用默认值静默替代。**必须先问、不得静默使用默认值；用户已经说过的不要重复问。** 在对话里用中文编号列出问题，等使用者回答后再执行。表中「推荐默认」只是建议，不是替使用者做决定。
+
+### 排序标准（必须按使用者选择执行）
+
+| 排序标准 | `--sort` 参数 | ScienceDirect | INFORMS（仅 keyword / advanced） |
+|---|---|---|---|
+| 相关度 | `relevance` | ✅ 支持 | ✅ 支持 |
+| 最新优先（新 → 旧） | `date` | ✅ 支持 | ✅ 支持 |
+| 最早优先（旧 → 新） | `date-asc` | ❌ 接口不支持 | ✅ 支持 |
+
+- 脚本会按所选标准请求平台接口，并在本地再次按日期排序，确保结果顺序与使用者要求一致。
+- **若使用者要求的排序标准或筛选条件不被平台接口支持**（例如 ScienceDirect 的最早优先 `date-asc`、ScienceDirect 在非 advanced 模式使用 `--open-access` / `--type`、INFORMS 的 journal / toc 模式排序）：**必须明确驳回并告知原因**（说明接口只支持哪些选项），请使用者改选已支持的排序标准；**不得静默替换、忽略或改回默认排序**。
+- **面向使用者的正常使用必须遵守以上询问流程；开发者自测 / 自动化测试不需要走对话询问**，可直接通过命令行参数调用脚本（如 `--sort date`）。
 
 | # | 询问项 | 推荐默认 | 说明 |
 |---|--------|---------|------|
@@ -59,7 +77,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 2 | 登录状态 | — | 是否已在**本机 Chrome** 登录机构账号；未登录先引导登录 |
 | 3 | Cookie 来源 | ScienceDirect：browser_cookie3 读 Chrome 磁盘；INFORMS：`--chrome-login` | 已登录自动读取；失败可 CDP 提取（需要 Playwright）、Cookie JSON 文件或先登录 Chrome。若使用者选择「游客」：INFORMS 不传 Cookie 参数；ScienceDirect 不能靠省略参数，见步骤 2 说明 |
 | 4 | 网络环境 | 自动检测到的 VPN / 代理 | 询问是否有本地代理地址（如 `http://127.0.0.1:7897`）、VPN TUN 模式，还是国内直连；INFORMS 只认代理环境变量（`HTTPS_PROXY`/`HTTP_PROXY`）或 VPN TUN，不读系统代理 |
-| 5 | 搜索条件 | — | 搜索模式（关键词 / 期刊 / 作者 / ISSN 等）、关键词、数量 `-n`（SD 默认 50，INFORMS 默认 100）、排序、年份范围、文章类型、是否仅开放获取 |
+| 5 | 搜索条件 | — | **必须先问**：搜索模式（关键词 / 期刊 / 作者 / ISSN 等）、**关键词或检索主题（必须由使用者回答，不得预设）**、数量 `-n`（SD 默认 50，INFORMS 默认 100）、**排序标准**（相关度 `relevance` / 最新优先 `date` / 最早优先 `date-asc`；ScienceDirect 不支持 `date-asc`，需说明并请使用者改选）、年份范围、文章类型、是否仅开放获取 |
 | 6 | 下载优先级 | PDF 优先，失败回退信息表格 | 可选仅信息表格或仅 PDF；ScienceDirect 用 `--priority`，INFORMS 用是否加 `--download-pdf` |
 | 7 | 信息表格格式 | `xlsx`（INFORMS 默认 `csv`） | ScienceDirect：`xlsx` / `csv` / `json` / `all`；INFORMS：`csv` / `json` / `xlsx` |
 | 8 | 下载位置 | 启动命令时的当前目录 | 可指定任意目录，如 `"D:/papers"`；ScienceDirect 用 `--output`，INFORMS 用 `-o` |
@@ -89,7 +107,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 信息表格格式 | `--format xlsx` / `csv` / `json` / `all` |
 | 下载位置 | `--output "<dir>"` |
 | 输出文件名 | `--filename "<name>"`（不含扩展名） |
-| 搜索条件 | `-m keyword` / `journal` / `journal_keyword` / `author` / `issn` / `advanced`，配合 `-q` / `-j` / `-a` / `--issn` / `-n` / `--sort relevance` 或 `date` / `--date 2020-2024` / `--type FLA` / `REV` / `SCO` / `--open-access`（各模式支持范围见下方表格） |
+| 搜索条件 | `-m keyword` / `journal` / `journal_keyword` / `author` / `issn` / `advanced`，配合 `-q` / `-j` / `-a` / `--issn` / `-n` / `--sort relevance` / `date`（最新优先）/ `date-asc`（最早优先，ScienceDirect 接口不支持，脚本会拒绝并说明原因） / `--date 2020-2024` / `--type FLA` / `REV` / `SCO` / `--open-access`（各模式支持范围见下方表格） |
 
 **ScienceDirect 筛选参数按模式的支持范围**（脚本会**静默忽略**当前模式不支持的筛选参数，不会报错）：
 
@@ -151,7 +169,7 @@ python "<skill_dir>/scripts/sd_scraper.py" --login-only
 | Cookie：Chrome 磁盘读取 | `--browser-cookies` |
 | Cookie：Cookie JSON 文件 | `--cookies-file "<path>"` |
 | Cookie：游客（不登录） | 不传任何 Cookie 参数（INFORMS 只有这种情况下才是游客；只能获取元数据，通常无法下载 PDF） |
-| 搜索条件 | `-m keyword` / `journal` / `toc` / `advanced`，配合 `-q` / `-j`（期刊代码，如 `mnsc`）/ `-v` / `-i` / `--author` / `--date` / `-n` / `--sort relevance` 或 `date`（各模式支持范围见下方说明） |
+| 搜索条件 | `-m keyword` / `journal` / `toc` / `advanced`，配合 `-q` / `-j`（期刊代码，如 `mnsc`）/ `-v` / `-i` / `--author` / `--date` / `-n` / `--sort relevance` / `date`（最新优先）/ `date-asc`（最早优先）（各模式支持范围见下方说明） |
 | 是否下载 PDF | 加 `--download-pdf` 下载；**不加则仅信息表格** |
 | 信息表格格式 | `--format csv`（默认）/ `json` / `xlsx` |
 | 下载位置 | `-o "<dir>"` |
@@ -159,10 +177,11 @@ python "<skill_dir>/scripts/sd_scraper.py" --login-only
 
 **INFORMS 筛选参数按模式的支持范围**（未支持的参数会被忽略）：
 
-- `keyword`：`-q`（可选 `-j` 限定期刊）、`--date`、`--sort`、`-n`。
+- `keyword`：`-q`（可选 `-j` 限定期刊）、`--date`、`--sort`（`relevance` / `date` 最新优先 / `date-asc` 最早优先）、`-n`。
+- 若使用者要求对 `journal` / `toc` 模式排序：这两个模式不支持排序（journal 按卷期时间倒序、toc 按卷期目录返回），必须向使用者说明并驳回，不得静默忽略。
 - `journal`：仅 `-j`、`-n`（按时间倒序浏览）；**忽略 `--date` / `--sort` / `--author`**。
 - `toc`：`-j`、`-v`、`-i`（返回该卷期全部文章）；**忽略 `-n` / `--date` / `--sort` / `--author`**。
-- `advanced`：`-q`、`-j`、`--author`、`--date`、`--sort`、`-n`（不支持 `-v` / `-i`）。
+- `advanced`：`-q`、`-j`、`--author`、`--date`、`--sort`（`relevance` / `date` 最新优先 / `date-asc` 最早优先）、`-n`（不支持 `-v` / `-i`）。
 - **INFORMS 没有文章类型 / 开放获取筛选参数**：使用者要求按 type / 开放获取筛选时，先说明此限制；若必须在 ScienceDirect 做同类筛选，改用 SD `-m advanced`。需要按 `--date` / `--sort` 筛选时请用 `keyword` 或 `advanced`。
 
 INFORMS 注意事项：

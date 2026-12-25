@@ -171,6 +171,31 @@ else:
 # 主爬虫类
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _date_sort_key(article):
+    """返回用于排序的日期键（优先 date，其次 year）。"""
+    date = str(article.get("date") or "").strip()
+    if date:
+        return date
+    year = str(article.get("year") or "").strip()
+    return f"{year}-00-00" if year else ""
+
+
+def _sort_results(results, sort_by):
+    """按使用者要求的排序标准做本地确定性排序。
+
+    - relevance: 保持平台相关度顺序
+    - date: 最新优先（新 → 旧）
+    - date-asc: 最早优先（旧 → 新）
+    """
+    if sort_by not in ("date", "date-asc"):
+        return results
+    reverse = sort_by == "date"
+    dated = [r for r in results if _date_sort_key(r)]
+    undated = [r for r in results if not _date_sort_key(r)]
+    dated.sort(key=_date_sort_key, reverse=reverse)
+    return dated + undated
+
+
 class INFORMSScraper:
     BASE_URL = "https://pubsonline.informs.org"
 
@@ -1085,6 +1110,10 @@ class INFORMSScraper:
                 "pageSize":  PAGE_SIZE,
             }
             if sort_by == "date":
+                # Atypon：最新优先（新 → 旧）
+                params["sortBy"] = "Most_Recent"
+            elif sort_by == "date-asc":
+                # Atypon：最早优先（旧 → 新）
                 params["sortBy"] = "Earliest_First"
             if date_range:
                 # Atypon 格式：startYear=2020&endYear=2024
@@ -1135,7 +1164,7 @@ class INFORMSScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, sort_by)
 
     def browse_journal(self, journal_code: str, count: int = 100) -> list:
         """
@@ -1275,6 +1304,10 @@ class INFORMSScraper:
             if journal_code:
                 params["SeriesKey"] = journal_code
             if sort_by == "date":
+                # Atypon：最新优先（新 → 旧）
+                params["sortBy"] = "Most_Recent"
+            elif sort_by == "date-asc":
+                # Atypon：最早优先（旧 → 新）
                 params["sortBy"] = "Earliest_First"
             if date_range:
                 parts = date_range.split("-")
@@ -1314,7 +1347,7 @@ class INFORMSScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, sort_by)
 
     # ── 保存结果 ─────────────────────────────────────────────────────────────
 
@@ -1530,8 +1563,8 @@ def _build_parser():
         help="最多抓取篇数（默认: 100）",
     )
     p.add_argument(
-        "--sort", choices=["relevance", "date"], default="relevance",
-        help="排序方式（默认: relevance）",
+        "--sort", choices=["relevance", "date", "date-asc"], default="relevance",
+        help="排序方式：relevance（默认）/ date（最新优先）/ date-asc（最早优先）；仅 keyword/advanced 模式生效",
     )
 
     # 认证
@@ -1617,6 +1650,11 @@ def _interactive_mode():
         date_range = d or None
 
     count = int(input("\n最多抓取多少篇（默认 100）: ").strip() or "100")
+    if mode in ("keyword", "advanced"):
+        sort_raw = input("排序标准 relevance / date（最新优先）/ date-asc（最早优先）[默认 relevance]: ").strip()
+        sort_by = sort_raw if sort_raw in ("relevance", "date", "date-asc") else "relevance"
+    else:
+        sort_by = "relevance"
 
     print("\n认证方式：")
     print("  1. 弹出 Chrome 窗口手动登录（★ 最推荐，session cookie 最完整）")
@@ -1654,7 +1692,7 @@ def _interactive_mode():
         "author":             author,
         "date":               date_range,
         "count":              count,
-        "sort":               "relevance",
+        "sort":               sort_by,
         "chrome_login":       use_chrome_login,
         "browser_cookies":    use_browser_cookies,
         "member":             member_id,

@@ -154,7 +154,7 @@ class TestSkillDocs(unittest.TestCase):
             self.assertIn(kw, fm)
         for ref in ("doctor.py", "setup_env.py", "references/troubleshooting.md",
                     "--priority", "--output", "--proxy", "--filename",
-                    '"<skill_dir>/'):
+                    '"<skill_dir>/', "date-asc", "不得替使用者预设", "开发者自测"):
             self.assertIn(ref, text)
 
     def test_troubleshooting_exists(self):
@@ -175,3 +175,55 @@ class TestReadmeSkillSection(unittest.TestCase):
         self.assertIn("Using as a Claude Skill", en)
         self.assertIn("~/.claude/skills/paper-scraper", en)
         self.assertIn("not supported", en)
+
+
+class TestSorting(unittest.TestCase):
+    def test_sd_sort_results_desc_asc_and_reject(self):
+        import sd_scraper
+        rows = [
+            {"date": "2020-01-01", "year": "2020"},
+            {"date": "2022-05-01", "year": "2022"},
+            {"date": "", "year": "2019"},
+            {"date": "2021-03-01", "year": "2021"},
+        ]
+        desc = [r["date"] or r["year"] for r in sd_scraper._sort_results(rows, "date")]
+        self.assertEqual(desc, ["2022-05-01", "2021-03-01", "2020-01-01", "2019"])
+        asc = [r["date"] or r["year"] for r in sd_scraper._sort_results(rows, "date-asc")]
+        self.assertEqual(asc, ["2019", "2020-01-01", "2021-03-01", "2022-05-01"])
+        self.assertEqual(sd_scraper._sort_results(rows, "relevance"), rows)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(sd_scraper._reject_unsupported_sort("date-asc"))
+            self.assertFalse(sd_scraper._reject_unsupported_sort("date"))
+
+    def test_english_sd_has_sorting_helpers(self):
+        import sd_scraper_en
+        rows = [{"date": "2020-01-01"}, {"date": "2022-01-01"}]
+        self.assertEqual(
+            [r["date"] for r in sd_scraper_en._sort_results(rows, "date-asc")],
+            ["2020-01-01", "2022-01-01"])
+
+    def test_informs_sort_results_and_platform_mapping(self):
+        import informs_scraper_en
+        rows = [{"year": "2020"}, {"year": "2023"}, {"year": "2021"}]
+        self.assertEqual(
+            [r["year"] for r in informs_scraper_en._sort_results(rows, "date")],
+            ["2023", "2021", "2020"])
+        self.assertEqual(
+            [r["year"] for r in informs_scraper_en._sort_results(rows, "date-asc")],
+            ["2020", "2021", "2023"])
+        src = (SCRIPTS_DIR / "informs_scraper_en.py").read_text(encoding="utf-8")
+        self.assertIn('params["sortBy"] = "Most_Recent"', src)
+        self.assertIn('params["sortBy"] = "Earliest_First"', src)
+
+    def test_cdp_sort_results_and_reject(self):
+        import cdp_scraper
+        rows = [{"year": "2020"}, {"year": "2022"}, {"year": ""}, {"year": "2021"}]
+        self.assertEqual(
+            [r["year"] for r in cdp_scraper._sort_cdp_results(rows, "date")],
+            ["2022", "2021", "2020", ""])
+        self.assertEqual(
+            [r["year"] for r in cdp_scraper._sort_cdp_results(rows, "date-asc")],
+            ["2020", "2021", "2022", ""])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cdp_scraper.cdp_search("test", 1, sort_by="date-asc"), [])
+

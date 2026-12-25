@@ -73,7 +73,7 @@ Every option that affects the outcome is **asked to the user first**; auto-detec
 | 1 | **Network** | Show auto-detection as default: "use detected VPN/proxy / other VPN proxy / TUN mode / domestic direct" |
 | 2 | **Login status** | "Are you logged in to your institutional account in local Chrome?" logged in auto-read / CDP extraction / cookie file / open Chrome to log in / guest |
 | 3 | **Cookie source** | browser_cookie3 from disk (recommended) / CDP extraction (incl. session) / manual cookie JSON; **when reading fails, ask the next step** (CDP / file / guest / exit) instead of silently switching |
-| 4 | **Search criteria** | Search mode, keywords/journal/author/ISSN, count, sort, year range, article type |
+| 4 | **Search criteria** | Search mode, keywords/journal/author/ISSN, count, sort criterion (`relevance` / `date` newest first / `date-asc` oldest first), year range, article type |
 | 5 | **Download priority** | Recommended: PDF first, fall back to info table; or info table only / PDF only / custom |
 | 6 | **Info table format** | `xlsx` (default) / `csv` / `json` / `all` |
 | 7 | **Download location** | Default suggestion = launch `cwd`; custom path can be entered (user-specified has highest priority) |
@@ -430,7 +430,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 | `--issn` | Journal ISSN |
 | `-n`, `--count` | Max papers to fetch (default: 50) |
 | `--date` | Year range, e.g. `2020-2024` |
-| `--sort` | `relevance` (default) or `date` |
+| `--sort` | Sort criterion: `relevance` (default) / `date` (newest first) / `date-asc` (oldest first; not supported by the ScienceDirect API — rejected with an explanation) |
 | `--type` | Article type: `FLA` / `REV` / `SCO`, etc. |
 | `--open-access` | Fetch open-access articles only |
 | `--browser-cookies` | Auto-read cookies from local Chrome (falls back to CDP extraction) |
@@ -452,6 +452,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 |----------|-------------|
 | `query` | Search keywords (positional, default `enterprise digital transformation`) |
 | `count` | Max papers to fetch (positional, default: 3) |
+| `--sort` | Sort criterion: `relevance` (default) / `date` (newest first) / `date-asc` (oldest first; not supported by the ScienceDirect API, rejected) |
 | `--download-pdfs` | Download PDFs after search |
 | `-o`, `--output` | Output directory (default: current directory at launch) |
 
@@ -466,6 +467,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 | `-i`, `--issue` | Issue number (toc mode) |
 | `--author` | Author name (advanced mode) |
 | `--date` | Year range, e.g. `2020-2024` |
+| `--sort` | Sort criterion (keyword / advanced modes only): `relevance` (default) / `date` (newest first) / `date-asc` (oldest first) |
 | `-n`, `--count` | Max papers (default: 100) |
 | `--chrome-login` | ★ Pop up Chrome for manual login (most reliable) |
 | `--browser-cookies` | Read cookies from local Chrome |
@@ -482,6 +484,8 @@ CLI mode writes directly to the `--output` directory (or current directory):
 
 - **Institutional access required** for full-text PDF download. Open-access papers can be downloaded without login. Both TLS and CDP methods depend on your existing Chrome login session.
 - **In mainland China**, `curl_cffi` search/token fetching is frequently blocked by GFW + Cloudflare; `scripts/sd_scraper.py` automatically falls back to CDP search. You can also pass `--proxy` for a local proxy or use `scripts/cdp_scraper.py`.
+- **Sort criteria**: relevance (`--sort relevance`), newest first (`--sort date`) and oldest first (`--sort date-asc`) are supported; scripts additionally apply a deterministic local date sort so the order matches the chosen criterion.
+- **Rejected when unsupported by the API**: the ScienceDirect search API only supports relevance and newest first, so `--sort date-asc` is rejected with an explanation; INFORMS `journal` / `toc` modes do not support sorting. The scripts never silently fall back to the default order.
 - **Rate limiting**: the scraper adds random delays between requests (default 2–5 s). Do not reduce these aggressively.
 - **Cross-platform**: Windows, macOS, and Linux are fully supported. The scripts auto-detect the OS and select the correct Chrome path automatically.
 - **Cookie expiry**: session cookies expire (typically days to weeks). Re-login if you encounter 403 errors.

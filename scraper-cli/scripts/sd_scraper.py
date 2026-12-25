@@ -592,6 +592,44 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
 # 核心爬虫类
 # ──────────────────────────────────────────────────────────────────────────────
 
+_SORT_CHOICES = ("relevance", "date", "date-asc")
+
+
+def _date_sort_key(article):
+    """返回用于排序的日期键（优先 YYYY-MM-DD，其次 YYYY）。"""
+    date = str(article.get("date") or "").strip()
+    if date:
+        return date
+    year = str(article.get("year") or "").strip()
+    return f"{year}-00-00" if year else ""
+
+
+def _sort_results(results, sort_by):
+    """按使用者要求的排序标准做本地确定性排序。
+
+    - relevance: 保持平台相关度顺序
+    - date: 最新优先（新 → 旧）
+    - date-asc: 最早优先（旧 → 新）
+    """
+    if sort_by not in ("date", "date-asc"):
+        return results
+    reverse = sort_by == "date"
+    dated = [r for r in results if _date_sort_key(r)]
+    undated = [r for r in results if not _date_sort_key(r)]
+    dated.sort(key=_date_sort_key, reverse=reverse)
+    return dated + undated
+
+
+def _reject_unsupported_sort(sort_by):
+    """ScienceDirect 搜索接口不支持的排序标准：打印原因并返回 True。"""
+    if sort_by == "date-asc":
+        print("[错误] ScienceDirect 搜索接口不支持「最早优先」（date-asc）排序："
+              "官方仅支持相关度（relevance）和最新优先（date）。"
+              "请改用 --sort relevance 或 --sort date。")
+        return True
+    return False
+
+
 class ScienceDirectScraper:
     BASE_URL = "https://www.sciencedirect.com"
     SEARCH_API = "https://www.sciencedirect.com/search/api"
@@ -733,6 +771,10 @@ class ScienceDirectScraper:
         per_page = 25
         total_known = None
 
+        # 拒绝平台接口不支持的排序标准（明确告知原因，不静默替换）
+        if _reject_unsupported_sort(params.get("sortBy", "relevance")):
+            return results
+
         # Step 1: 获取 token（只需首次）
         token_params = {k: v for k, v in params.items()}
         token_params["offset"] = 0
@@ -829,7 +871,7 @@ class ScienceDirectScraper:
 
             self._delay()
 
-        return results
+        return _sort_results(results, params.get("sortBy", "relevance"))
 
     def _parse_article(self, item: dict) -> dict:
         """解析单条搜索结果。"""
@@ -2572,6 +2614,9 @@ def interactive_mode():
     article_type = _input_optional("  文章类型")
     count      = _input_int("  最大抓取数量", 50)
     sort_raw   = input("  排序方式 relevance/date [默认 relevance]: ").strip()
+    if sort_raw == "date-asc":
+        _reject_unsupported_sort(sort_raw)
+        return
     sort_by    = sort_raw if sort_raw in ("relevance", "date") else "relevance"
 
     # ── 搜索阶段：TLS 优先 → CDP 降级 ────────────────────────────
@@ -2602,7 +2647,7 @@ def interactive_mode():
         print("  自动降级到 CDP 搜索（使用真实 Chrome 窗口）…")
         if HAS_CDP and _ensure_chrome_for_cdp():
             try:
-                results = cdp_search(query or journal or "machine learning", count)
+                results = cdp_search(query or journal or "machine learning", count, sort_by=sort_by)
                 if results:
                     print(f"  ✓ CDP 搜索成功，获取 {len(results)} 条")
             except Exception as e:
@@ -2696,8 +2741,8 @@ def build_parser():
     parser.add_argument("--issn",          help="期刊 ISSN")
     parser.add_argument("-n", "--count",   type=int, default=None, help="最大抓取数量（默认 50）")
     parser.add_argument("--date",          help="年份范围，如 2020-2024")
-    parser.add_argument("--sort",          choices=["relevance", "date"], default=None,
-                        help="排序：relevance（默认）/ date")
+    parser.add_argument("--sort",          choices=["relevance", "date", "date-asc"], default=None,
+                        help="排序：relevance（默认）/ date（最新优先）/ date-asc（最早优先，ScienceDirect 接口不支持，会被拒绝）")
     parser.add_argument("--type",  dest="article_type",
                         choices=["FLA", "REV", "SCO", "EDB", "ERR", "COR"],
                         help="文章类型: FLA 完整文章 / REV 综述 / SCO 短通讯")
@@ -2873,9 +2918,15 @@ def main():
             sort_raw = input("  排序方式 relevance/date [默认 relevance]: ").strip()
         except EOFError:
             sort_raw = ""
+        if sort_raw == "date-asc":
+            _reject_unsupported_sort(sort_raw)
+            sys.exit(2)
         sort_by = sort_raw if sort_raw in ("relevance", "date") else "relevance"
     else:
         sort_by = "relevance"
+
+    if _reject_unsupported_sort(sort_by):
+        sys.exit(2)
 
     date_range = args.date
     if date_range is None and interactive_env:
@@ -2925,7 +2976,7 @@ def main():
         if HAS_CDP and _ensure_chrome_for_cdp():
             search_term = query or journal or "all"
             try:
-                results = cdp_search(search_term, count)
+                results = cdp_search(search_term, count, sort_by=sort_by)
                 if results:
                     print(f"  ✓ CDP 搜索成功，获取 {len(results)} 条")
             except Exception as e:

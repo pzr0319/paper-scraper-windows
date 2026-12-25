@@ -375,12 +375,36 @@ def _extract_results_from_dom(tab, max_results=25):
 
 # ── 搜索流程 ────────────────────────────────────────────────────────────────────
 
-def cdp_search(query, count=25):
-    """通过 CDP 搜索 ScienceDirect 并返回论文列表。"""
-    print(f"\n[CDP 搜索]  关键词: {query}  (目标 {count} 篇)")
+def _sort_cdp_results(results, sort_by):
+    """按使用者要求的排序标准对 CDP 搜索结果做本地确定性排序（CDP 结果含 year 字段）。"""
+    if sort_by not in ("date", "date-asc"):
+        return results
+    reverse = sort_by == "date"
+
+    def _key(r):
+        return str(r.get("year") or "").strip()
+
+    dated = [r for r in results if _key(r)]
+    undated = [r for r in results if not _key(r)]
+    dated.sort(key=_key, reverse=reverse)
+    return dated + undated
+
+
+def cdp_search(query, count=25, sort_by="relevance"):
+    """通过 CDP 搜索 ScienceDirect 并返回论文列表（支持 relevance / date 排序）。"""
+    print(f"\n[CDP 搜索]  关键词: {query}  (目标 {count} 篇，排序: {sort_by})")
+    if sort_by == "date-asc":
+        print("[错误] ScienceDirect 搜索接口不支持「最早优先」（date-asc）排序："
+              "官方仅支持相关度（relevance）和最新优先（date）。")
+        return []
+    if sort_by not in ("relevance", "date"):
+        sort_by = "relevance"
 
     # 1. 打开搜索页
-    search_url = f"{BASE_URL}/search?qs={urllib.parse.quote(query)}&show={min(count, 100)}"
+    params = {"qs": query, "show": min(count, 100)}
+    if sort_by == "date":
+        params["sortBy"] = "date"
+    search_url = f"{BASE_URL}/search?{urllib.parse.urlencode(params)}"
     print(f"  打开搜索页...")
     tab = _new_tab(search_url)
 
@@ -413,6 +437,7 @@ def cdp_search(query, count=25):
     results = _extract_results_from_dom(tab, count)
 
     _close_tab(tab["id"])
+    results = _sort_cdp_results(results, sort_by)
     print(f"  共获取 {len(results)} 条结果")
     return results
 
@@ -619,6 +644,8 @@ def main():
                         help="最大抓取数量（默认: 3）")
     parser.add_argument("--download-pdfs", action="store_true",
                         help="搜索后下载 PDF")
+    parser.add_argument("--sort", choices=["relevance", "date", "date-asc"], default="relevance",
+                        help="排序：relevance（默认）/ date（最新优先）/ date-asc（最早优先，接口不支持，会被拒绝）")
     parser.add_argument("-o", "--output", default=None,
                         help="输出目录（默认: 启动命令时的当前目录）")
 
@@ -626,6 +653,11 @@ def main():
     query = args.query
     count = args.count
     download = args.download_pdfs
+    if args.sort == "date-asc":
+        print("[错误] ScienceDirect 搜索接口不支持「最早优先」（date-asc）排序："
+              "官方仅支持相关度（relevance）和最新优先（date）。"
+              "请改用 --sort relevance 或 --sort date。")
+        sys.exit(2)
 
     # 自动检测代理
     proxy = _detect_proxy()
@@ -655,7 +687,7 @@ def main():
         os.makedirs(output_dir, exist_ok=True)
 
     # 搜索
-    results = cdp_search(query, count)
+    results = cdp_search(query, count, sort_by=args.sort)
     if not results:
         print("\n未获取到任何结果。")
         sys.exit(1)
