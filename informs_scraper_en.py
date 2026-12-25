@@ -1486,11 +1486,11 @@ Examples:
     p.add_argument("--member",   help="INFORMS member ID")
     p.add_argument("--password", help="Account password (used with --member)")
 
-    _default_out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result")
+    _default_out = os.getcwd()
     p.add_argument(
         "-o", "--output-dir",
         default=_default_out,
-        help=f"Output directory (default: {_default_out})",
+        help=f"Output directory (default: current directory at launch; user-specified has highest priority)",
     )
     p.add_argument(
         "--format", choices=["csv", "json", "xlsx"], default="csv",
@@ -1567,7 +1567,7 @@ def _interactive_mode():
         password  = input("Password: ").strip()
 
     dl_pdf = input("\nDownload PDFs? (y/N): ").strip().lower() == "y"
-    _default_out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result")
+    _default_out = os.getcwd()
     output_dir = input(f"Output directory (default {_default_out}): ").strip() or _default_out
     fmt = input("Output format (csv/json/xlsx, default csv): ").strip().lower() or "csv"
 
@@ -1658,8 +1658,7 @@ def main():
         print("\nNo papers found. Exiting.")
         return
 
-    output_dir = cfg.get("output_dir",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result"))
+    output_dir = cfg.get("output_dir", os.getcwd())
     timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S")
     base_name  = f"informs_{mode}_{timestamp}"
     fmt        = cfg.get("format", "csv")

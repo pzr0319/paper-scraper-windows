@@ -44,10 +44,11 @@ The scrapers implement a complete four-layer fallback chain to maximize success 
 
 | Layer | Preferred | Fallback | When Fallback Triggers |
 |-------|-----------|----------|------------------------|
-| **Cookie** | `browser_cookie3` (reads Chrome cookies from disk) | CDP Chrome launch (extracts cookies via DevTools) | `browser_cookie3` not installed or returns empty |
+| **Cookie** | `browser_cookie3` (reads Chrome cookies from disk) | CDP Chrome launch (extracts cookies via DevTools, incl. session) | `browser_cookie3` not installed or returns empty |
 | **Search** | `curl_cffi` TLS fingerprint emulation | CDP real Chrome window (bypasses JS Challenge) | Search returns 0 results (Cloudflare blocked) |
-| **PDF Download** | CDP `printToPDF` / `curl_cffi` direct download | Info table CSV (always saved before PDF attempt) | PDF download fails for any reason |
-| **Output Dir** | User-specified `--output` path | `os.getcwd()` (the directory where you launched the script) | No `--output` flag provided |
+| **PDF Download** | Chrome download (Strategy A `pdf_url` direct first) → CDP `printToPDF` → DevTools capture | Info table CSV (saved per download priority) | Previous method got 0 successes or PDF download fails |
+| **Output Dir** | User-specified `--output` path (highest priority) | `os.getcwd()` (directory where Claude/command was launched) | No `--output` flag provided |
+| **Network** | Auto-detected VPN/proxy (preferred) | Ask user → domestic direct | No proxy/VPN adapter detected |
 
 **Key guarantee:** the CSV info table is saved **before** PDF download is attempted. Even if every PDF fails, you never lose the search results.
 
@@ -256,8 +257,11 @@ Output defaults to `os.getcwd()` — the directory where you launched the script
 | `--browser-cookies` | Auto-read cookies from local Chrome |
 | `--cookies` | Path to a cookie JSON file |
 | `--format` | Output format: `xlsx` (default) / `csv` / `json` / `all` |
-| `--download-pdfs` | Download PDFs after saving metadata |
-| `--output` | Custom output directory (default: current working directory) |
+| `--download-pdfs` | Download PDFs after saving metadata (equivalent to `--priority pdf`) |
+| `--priority` | Download priority: `pdf` (default, PDF first with info-table fallback) / `table` (info table only) / `pdf-only` (PDF only, no info table) |
+| `--proxy` | VPN/proxy URL (e.g. `http://127.0.0.1:7897`), takes precedence over auto-detect |
+| `--network` | Network mode: `vpn` / `direct` |
+| `--output` | Custom output directory (default: current directory at launch; highest priority) |
 | `--open-browser-login` | Open Chrome for manual institutional login |
 | `--interactive` | Launch interactive wizard |
 
@@ -268,7 +272,7 @@ Output defaults to `os.getcwd()` — the directory where you launched the script
 | `query` | Search keywords (positional, required) |
 | `count` | Max papers to fetch (positional, default: 3) |
 | `--download-pdfs` | Download PDFs after search |
-| `-o`, `--output` | Output directory (default: `./results/`) |
+| `-o`, `--output` | Output directory (default: current directory at launch) |
 
 ### INFORMS (`informs_scraper_en.py` / `informs_scraper.py`)
 

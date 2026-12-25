@@ -28,74 +28,157 @@ BASE_CDP = "http://127.0.0.1:9222"
 BASE_URL = "https://www.sciencedirect.com"
 
 
-def _detect_proxy():
-    """自动检测用户全局代理设置。
+# ── 网络环境检测（VPN/代理 优先 → 询问使用者 → 国内直连）──────────────────────
 
-    检测顺序：
-    1. 环境变量 HTTPS_PROXY / HTTP_PROXY
-    2. Windows 注册表 Internet Settings
-    3. macOS 系统代理设置
+_NETWORK_MODE_CACHE = {}
 
-    返回代理 URL 字符串（如 "http://127.0.0.1:7897"），未检测到返回 None。
-    """
-    # 1) 环境变量
-    for var in ("HTTPS_PROXY", "HTTP_PROXY"):
-        val = os.environ.get(var, "")
+
+def _normalize_proxy_url(proxy: str) -> str:
+    proxy = (proxy or "").strip().strip('"')
+    if proxy and "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
+
+
+def _find_proxy_setting():
+    """查找环境变量/系统代理设置。返回 (proxy_url | None, source)。"""
+    # 1) 环境变量（大小写都查）
+    for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                "ALL_PROXY", "all_proxy"):
+        val = os.environ.get(var, "").strip()
         if val:
-            print(f"[代理检测] 从环境变量 {var} 发现: {val}")
-            return val
+            return _normalize_proxy_url(val), f"环境变量 {var}"
 
     IS_WINDOWS = platform.system() == "Windows"
 
-    # 2) Windows 注册表
+    # 2) Windows 注册表（仅在 ProxyEnable=1 时生效）
     if IS_WINDOWS:
         try:
-            result = subprocess.run(
-                ["reg", "query",
-                 r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                 "/v", "ProxyServer"],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                for line in result.stdout.splitlines():
-                    line = line.strip()
-                    if "ProxyServer" in line:
-                        parts = line.split("REG_SZ", 1)
-                        if len(parts) >= 2:
-                            proxy = parts[1].strip()
-                            if proxy:
-                                # 补全 http:// 前缀
-                                if "://" not in proxy:
-                                    proxy = f"http://{proxy}"
-                                print(f"[代理检测] 从 Windows 注册表发现: {proxy}")
-                                return proxy
+            import winreg
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+            ) as key:
+                try:
+                    enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+                except FileNotFoundError:
+                    enabled = 0
+                if enabled:
+                    try:
+                        server, _ = winreg.QueryValueEx(key, "ProxyServer")
+                    except FileNotFoundError:
+                        server = ""
+                    server = str(server or "").strip()
+                    if server:
+                        proxy = server
+                        if "=" in server:
+                            # 形式: "http=127.0.0.1:7897;https=127.0.0.1:7897"
+                            mapping = {}
+                            for part in server.split(";"):
+                                if "=" in part:
+                                    k, v = part.split("=", 1)
+                                    mapping[k.strip().lower()] = v.strip()
+                            proxy = mapping.get("https") or mapping.get("http") or server
+                        return _normalize_proxy_url(proxy), "Windows 系统代理"
         except Exception:
             pass
 
-    # 3) macOS 系统代理（通过 scutil）
+    # 3) macOS 系统代理（scutil --proxy）
     if not IS_WINDOWS:
         try:
             result = subprocess.run(
-                ["scutil", "--proxy"],
-                capture_output=True, text=True, timeout=10
-            )
+                ["scutil", "--proxy"], capture_output=True, text=True, timeout=10)
             if result.returncode == 0:
-                http_host = http_port = None
+                data = {}
                 for line in result.stdout.splitlines():
-                    line = line.strip()
-                    if line.startswith("HTTPProxy :") and "0" not in line.split(":")[-1]:
-                        http_host = line.split(":", 1)[-1].strip()
-                    if line.startswith("HTTPPort :"):
-                        http_port = line.split(":", 1)[-1].strip()
-                if http_host and http_port:
-                    proxy = f"http://{http_host}:{http_port}"
-                    print(f"[代理检测] 从 macOS 系统代理发现: {proxy}")
-                    return proxy
+                    if ":" in line:
+                        k, v = line.split(":", 1)
+                        data[k.strip()] = v.strip()
+                for proto in ("HTTPS", "HTTP"):
+                    if data.get(f"{proto}Enable") == "1":
+                        host = data.get(f"{proto}Proxy", "")
+                        port = data.get(f"{proto}Port", "")
+                        if host and port:
+                            return f"http://{host}:{port}", f"macOS {proto} 系统代理"
         except Exception:
             pass
 
-    print("[代理检测] 未检测到代理设置")
+    return None, ""
+
+
+def _detect_vpn_adapter():
+    """检测 TUN/TAP 模式 VPN 的虚拟网卡（启发式）。返回网卡描述或 None。
+
+    说明：TUN 模式 VPN 没有 HTTP 代理地址可读，只能查当前 Up 状态的网卡。
+    Windows 用 PowerShell Get-NetAdapter（属性名/状态值为英文，不受系统语言影响）。
+    """
+    keywords = ("wintun", "tap-windows", "wireguard", "openvpn", "tailscale",
+                "zerotier", "clash", "mihomo", "sing-box", "v2ray", "tun")
+    system = platform.system()
+    try:
+        if system == "Windows":
+            result = subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | "
+                 "ForEach-Object { $_.Name + '|' + $_.InterfaceDescription }"],
+                capture_output=True, text=True, timeout=15)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    low = line.lower()
+                    if any(k in low for k in keywords):
+                        return line.replace("|", " - ")[:80]
+        else:
+            result = subprocess.run(
+                ["ifconfig"], capture_output=True, text=True, timeout=10)
+            if result.returncode == 0:
+                for line in result.stdout.splitlines():
+                    if line and not line[0].isspace():
+                        iface = line.split(":")[0].strip().lower()
+                        if iface.startswith(("tun", "tap", "wg")):
+                            return iface
+    except Exception:
+        pass
     return None
+
+
+def _detect_network_mode(verbose=False):
+    """自动探测当前网络出口。
+
+    返回 (proxy_url | None, mode_label | None, vpn_adapter | None)：
+      - proxy_url 非空   → 检测到本地 HTTP 代理（通常来自 VPN 客户端）
+      - vpn_adapter 非空 → 检测到 TUN 模式 VPN 虚拟网卡（流量已走该网卡）
+      - 两者皆空         → 未自动检测到 VPN/代理，应由调用方询问使用者
+    结果会缓存；verbose=True 时打印检测结论。
+    """
+    if not _NETWORK_MODE_CACHE:
+        proxy, source = _find_proxy_setting()
+        vpn_adapter = None if proxy else _detect_vpn_adapter()
+        if proxy:
+            label = f"VPN/代理网络 — 通过 {proxy}（来源: {source}）"
+        elif vpn_adapter:
+            label = f"VPN 虚拟网卡模式 — {vpn_adapter}（TUN 全局代理）"
+        else:
+            label = None
+        _NETWORK_MODE_CACHE.update({
+            "proxy": proxy, "source": source,
+            "vpn_adapter": vpn_adapter, "label": label,
+        })
+    if verbose and _NETWORK_MODE_CACHE["label"]:
+        print(f"[网络检测] {_NETWORK_MODE_CACHE['label']}")
+    return (_NETWORK_MODE_CACHE["proxy"],
+            _NETWORK_MODE_CACHE["label"],
+            _NETWORK_MODE_CACHE["vpn_adapter"])
+
+
+def _detect_proxy():
+    """兼容旧接口：返回代理 URL（如 "http://127.0.0.1:7897"），未检测到返回 None。"""
+    proxy, label, _ = _detect_network_mode(verbose=False)
+    if label:
+        print(f"[网络检测] {label}")
+    return proxy
 
 
 # ── CDP 低层工具 ────────────────────────────────────────────────────────────────
@@ -370,6 +453,25 @@ def _cdp_download_pdf(tab, pii, paper, pdf_dir, idx):
     print(f"    等待 PDF 渲染...")
     time.sleep(18)
 
+    # 状态辨别：确认标签页最终落地的是 PDF，而不是登录页/人机验证页。
+    # 未登录时 pdfft 会重定向到 HTML 页面，printToPDF 会把该页面打成"假 PDF"。
+    try:
+        cws = _ws_connect(pdf_tab)
+        _cdp_send(cws, "Runtime.evaluate", {
+            "expression": "location.href + '\\n' + (document.contentType || '')",
+            "returnByValue": True,
+        })
+        info_msg = _cdp_recv(cws, timeout_loops=12)
+        cws.close()
+        info_val = info_msg.get("result", {}).get("result", {}).get("value", "") or ""
+        final_url, _, page_ct = info_val.partition("\n")
+        if not ("sciencedirectassets.com" in final_url or "pdf" in page_ct.lower()):
+            _close_tab(pdf_tab["id"])
+            hint = "登录已过期或无下载权限" if "sciencedirect" in final_url else "被重定向"
+            return False, f"落地页非 PDF（{hint}）: {final_url[:100]}"
+    except Exception:
+        pass  # 探测失败不阻断，继续原流程
+
     # 步骤 4: 短连接 printToPDF
     try:
         pws = _ws_connect(pdf_tab)
@@ -430,19 +532,29 @@ def _make_pdf_filename(idx, paper):
 
 
 def cdp_download_pdfs(results, output_dir):
-    """通过 CDP 批量下载 PDF（每篇独立标签页）。"""
+    """通过 CDP 批量下载 PDF（每篇独立标签页）。
+
+    返回可用的 PDF 篇数（本次新下载 + 已存在），0 表示未得到任何 PDF。
+    """
     pdf_dir = os.path.join(output_dir, "pdfs")
     os.makedirs(pdf_dir, exist_ok=True)
 
     print(f"\n[CDP PDF 下载]  共 {len(results)} 篇 → {pdf_dir}")
 
-    success = fail = skip = 0
+    success = fail = skip = existing = 0
 
     for idx, paper in enumerate(results):
         pii = paper.get("pii", "")
         if not pii:
             print(f"  [{idx + 1}] 跳过（无 PII）")
             skip += 1
+            continue
+
+        filename = _make_pdf_filename(idx + 1, paper)
+        filepath = os.path.join(pdf_dir, filename)
+        if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
+            print(f"  [{idx + 1}/{len(results)}] 已存在，跳过: {filename}")
+            existing += 1
             continue
 
         title = paper.get("title", "")[:60]
@@ -471,7 +583,8 @@ def cdp_download_pdfs(results, output_dir):
         if idx < len(results) - 1:
             time.sleep(5)
 
-    print(f"\n[PDF 完成] 成功: {success}  失败: {fail}  跳过: {skip}")
+    print(f"\n[PDF 完成] 成功: {success}  已存在: {existing}  失败: {fail}  跳过: {skip}")
+    return success + existing
 
 
 # ── 保存 ────────────────────────────────────────────────────────────────────────
@@ -507,7 +620,7 @@ def main():
     parser.add_argument("--download-pdfs", action="store_true",
                         help="搜索后下载 PDF")
     parser.add_argument("-o", "--output", default=None,
-                        help="输出目录（默认: 脚本所在目录下的 results/）")
+                        help="输出目录（默认: 启动命令时的当前目录）")
 
     args = parser.parse_args()
     query = args.query
@@ -530,12 +643,11 @@ def main():
         print("请先运行: python extract_cookies_cdp.py")
         sys.exit(1)
 
-    # 输出目录：用户指定 > 脚本目录下的 results/ > 启动目录
-    script_dir = os.path.dirname(os.path.abspath(__file__))
+    # 输出目录：用户指定(-o)优先级最高；未指定则用启动命令时的当前目录(cwd)
     if args.output:
         output_dir = os.path.abspath(args.output)
     else:
-        output_dir = os.path.join(script_dir, "results")
+        output_dir = launch_dir
     try:
         os.makedirs(output_dir, exist_ok=True)
     except Exception:

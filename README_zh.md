@@ -44,10 +44,11 @@
 
 | 层级 | 优先方案 | 降级方案 | 降级触发条件 |
 |------|---------|---------|-------------|
-| **Cookie** | `browser_cookie3`（从 Chrome 磁盘读取） | CDP 启动 Chrome（调试端口提取） | `browser_cookie3` 未安装或返回空 |
+| **Cookie** | `browser_cookie3`（从 Chrome 磁盘读取） | CDP 启动 Chrome（调试端口提取，含 session） | `browser_cookie3` 未安装或返回空 |
 | **搜索** | `curl_cffi` TLS 指纹模拟 | CDP 真实 Chrome 窗口（绕过 JS Challenge） | 搜索返回 0 条结果（Cloudflare 拦截） |
-| **PDF 下载** | CDP `printToPDF` / `curl_cffi` 直连 | 信息表格 CSV（PDF 尝试前已保存） | PDF 下载失败 |
-| **输出目录** | 用户 `--output` 指定路径 | `os.getcwd()`（启动脚本的目录） | 未提供 `--output` 参数 |
+| **PDF 下载** | Chrome 下载（策略A `pdf_url` 直连优先）→ CDP `printToPDF` → DevTools 拦截 | 信息表格 CSV（按下载优先级保存） | 前一级 0 成功或 PDF 下载失败 |
+| **输出目录** | 用户 `--output` 指定路径（优先级最高） | `os.getcwd()`（启动 Claude / 命令的目录） | 未提供 `--output` 参数 |
+| **网络** | 自动检测 VPN/代理（优先） | 询问使用者 → 国内直连 | 未检测到代理/VPN 网卡 |
 
 **关键保障：** CSV 信息表格在 PDF 下载**之前**就已保存——即使所有 PDF 都下载失败，搜索结果也不会丢失。
 
@@ -256,8 +257,11 @@ python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --pass
 | `--browser-cookies` | 自动从本机 Chrome 读取 Cookie |
 | `--cookies` | 指定 Cookie JSON 文件路径 |
 | `--format` | 输出格式：`xlsx`（默认）/ `csv` / `json` / `all` |
-| `--download-pdfs` | 搜索后下载 PDF |
-| `--output` | 自定义输出目录（默认：当前工作目录） |
+| `--download-pdfs` | 搜索后下载 PDF（等价于 `--priority pdf`） |
+| `--priority` | 下载优先级：`pdf`（默认，PDF 优先失败回退信息表格）/ `table`（仅信息表格）/ `pdf-only`（仅 PDF 不保存表格） |
+| `--proxy` | VPN/代理地址（如 `http://127.0.0.1:7897`），优先级高于自动检测 |
+| `--network` | 网络方式：`vpn` / `direct` |
+| `--output` | 自定义输出目录（默认：启动命令时的当前目录；指定后优先级最高） |
 | `--open-browser-login` | 打开 Chrome 供机构登录 |
 | `--interactive` | 启动交互式向导 |
 
@@ -268,7 +272,7 @@ python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --pass
 | `query` | 搜索关键词（位置参数，必填） |
 | `count` | 最大抓取数量（位置参数，默认 3） |
 | `--download-pdfs` | 搜索后下载 PDF |
-| `-o`, `--output` | 输出目录（默认：`./results/`） |
+| `-o`, `--output` | 输出目录（默认：启动命令时的当前目录） |
 
 ### INFORMS（`informs_scraper.py` / `informs_scraper_en.py`）
 

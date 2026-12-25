@@ -1554,8 +1554,8 @@ def _build_parser():
     # 输出
     p.add_argument(
         "-o", "--output-dir",
-        default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result"),
-        help="输出目录（默认: 脚本所在目录下的 informs_result/）",
+        default=os.getcwd(),
+        help="输出目录（默认: 启动命令时的当前目录；指定后优先级最高）",
     )
     p.add_argument(
         "--format", choices=["csv", "json", "xlsx"], default="csv",
@@ -1638,7 +1638,7 @@ def _interactive_mode():
         password  = input("密码: ").strip()
 
     dl_pdf = input("\n是否下载 PDF？（y/N）: ").strip().lower() == "y"
-    _default_out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result")
+    _default_out = os.getcwd()
     output_dir = (
         input(f"输出目录（默认 {_default_out}）: ").strip()
         or _default_out
@@ -1736,8 +1736,7 @@ def main():
         return
 
     # ── 保存元数据 ──────────────────────────────────────────────────────────
-    output_dir = cfg.get("output_dir",
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "informs_result"))
+    output_dir = cfg.get("output_dir", os.getcwd())
     timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S")
     base_name  = f"informs_{mode}_{timestamp}"
     fmt        = cfg.get("format", "csv")

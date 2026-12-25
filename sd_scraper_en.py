@@ -2,10 +2,11 @@
 """ScienceDirect Paper Scraper v2.1 — TLS-first, auto-fallback to CDP.
 
 Fallback strategy:
-  Cookie: browser_cookie3 (preferred) → CDP Chrome launch (fallback)
+  Cookie: browser_cookie3 from disk (preferred) → CDP real Chrome extraction (incl. session)
   Search: curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when blocked)
-  PDF:    CDP/direct download (preferred) → info table CSV (auto-saved on failure)
-  Output: current directory (default) → --output custom path
+  PDF:    Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
+  Output: launch directory (default) → --output custom path (user-specified has highest priority)
+  Network: auto-detect VPN/proxy (preferred) → ask user if undetected → domestic direct
 
 Usage:
     python sd_scraper_en.py                                    # Interactive wizard
@@ -45,12 +46,170 @@ try:
 except ImportError:
     HAS_OPENPYXL = False
 
+# Optional dependencies for PDF download methods (choose fallback chain start)
+try:
+    import playwright  # noqa: F401
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    HAS_PLAYWRIGHT = False
+
+try:
+    import websocket  # noqa: F401
+    HAS_WEBSOCKET = True
+except ImportError:
+    HAS_WEBSOCKET = False
+
 # CDP fallback import (for when curl_cffi gets blocked by Cloudflare JS Challenge)
 try:
-    from cdp_scraper import cdp_search, cdp_download_pdfs, _save_csv as _cdp_save_csv, _detect_proxy
+    from cdp_scraper import (
+        cdp_search, cdp_download_pdfs, _save_csv as _cdp_save_csv,
+        _detect_proxy, _detect_network_mode,
+    )
     HAS_CDP = True
 except ImportError:
     HAS_CDP = False
+
+    def _detect_proxy():
+        return None
+
+    def _detect_network_mode(verbose=False):
+        return None, None, None
+
+
+# ── Network mode selection (VPN/proxy first → ask user → domestic direct) ────
+
+_NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vpn-tun"|"direct"}
+
+
+def _select_network(ask=None, cli_proxy=None, cli_network=None):
+    """Determine and cache the network mode for this run.
+
+    Priority:
+      1. Explicit user choice (--proxy / --network / interactive input)
+      2. Auto-detected VPN/proxy interface (VPN preferred)
+      3. Not detected → ask the user
+      4. Truly none → domestic direct connection
+    Returns {"proxy", "label", "mode"}.
+    """
+    if _NETWORK_SELECTION:
+        return _NETWORK_SELECTION
+
+    proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
+
+    if cli_proxy:
+        proxy = cli_proxy.strip()
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        result = {"proxy": proxy, "mode": "proxy",
+                  "label": f"User-specified VPN/proxy — via {proxy}"}
+    elif cli_network == "direct":
+        result = {"proxy": None, "mode": "direct",
+                  "label": "Domestic direct connection — user chose no proxy"}
+    elif cli_network == "vpn" and not proxy:
+        result = {"proxy": None, "mode": "vpn-tun",
+                  "label": "VPN mode — user-specified (no HTTP proxy address detected, using system VPN routing)"}
+    elif proxy:
+        result = {"proxy": proxy, "mode": "proxy", "label": label}
+    elif vpn_adapter:
+        result = {"proxy": None, "mode": "vpn-tun", "label": label}
+    elif ask is not None:
+        choice = ask()
+        if choice[0] == "proxy" and choice[1]:
+            p = choice[1].strip()
+            if "://" not in p:
+                p = "http://" + p
+            result = {"proxy": p, "mode": "proxy",
+                      "label": f"VPN/proxy network — via {p} (provided by user)"}
+        elif choice[0] == "vpn-tun":
+            result = {"proxy": None, "mode": "vpn-tun",
+                      "label": "VPN virtual adapter mode — confirmed by user (no HTTP proxy address detected)"}
+        else:
+            result = {"proxy": None, "mode": "direct",
+                      "label": "Domestic direct connection — no proxy/VPN adapter detected and user confirmed direct"}
+    else:
+        result = {"proxy": None, "mode": "direct",
+                  "label": "Domestic direct connection — no HTTP proxy or VPN virtual adapter detected"}
+
+    _NETWORK_SELECTION.update(result)
+    print(f"[Network] {result['label']}")
+    return _NETWORK_SELECTION
+
+
+def _network_proxy():
+    """Return the proxy URL selected for this run (None when direct)."""
+    if not _NETWORK_SELECTION:
+        _select_network()
+    return _NETWORK_SELECTION.get("proxy")
+
+
+def _ask_network_choice():
+    """Ask the user which network to use when no VPN/proxy interface is detected."""
+    print("\n[Network] No VPN/proxy interface auto-detected (no proxy env vars, system proxy or VPN adapter).")
+    print("  Please confirm your network environment:")
+    print("    1. VPN/proxy (optional: enter proxy URL e.g. http://127.0.0.1:7897; Enter = TUN mode)")
+    print("    2. Domestic direct connection")
+    try:
+        raw = input("  Choose [1/2, default 2]: ").strip()
+    except EOFError:
+        print("  (Non-interactive environment: continuing with domestic direct; pass --proxy URL or --network vpn for VPN)")
+        return ("direct", None)
+    if raw in ("1", "vpn", "VPN", "proxy"):
+        try:
+            addr = input("  Proxy URL (press Enter for TUN mode): ").strip()
+        except EOFError:
+            addr = ""
+        if addr:
+            return ("proxy", addr)
+        return ("vpn-tun", None)
+    return ("direct", None)
+
+
+def _proxy_kwargs():
+    """curl_cffi Session proxy kwargs (inject proxy when selected, else direct)."""
+    proxy = _network_proxy()
+    return {"proxy": proxy} if proxy else {}
+
+
+# ── Response status discrimination ────────────────────────────────────────────
+
+def _classify_pdf_response(resp):
+    """Classify whether a response is a real PDF using HTTP status/headers/body.
+
+    Returns (is_pdf: bool, reason: str); reason can be printed directly.
+    """
+    status = getattr(resp, "status_code", None)
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        ct = (headers.get("content-type", "") or "").lower()
+        cf_mitigated = (headers.get("cf-mitigated", "") or "").lower()
+    except Exception:
+        ct = cf_mitigated = ""
+    body = getattr(resp, "content", b"") or b""
+    head = body[:2048].lower()
+    final_url = str(getattr(resp, "url", "") or "")
+
+    challenge_signals = (b"challenge-platform", b"verify you are human",
+                         b"are you a robot", b"cf-browser-verification",
+                         b"just a moment")
+    if "challenge" in cf_mitigated or any(s in head for s in challenge_signals):
+        return False, f"HTTP {status}: Cloudflare challenge/bot-check page (HTML), not PDF"
+    if status in (401, 403):
+        return False, f"HTTP {status}: no download permission or institutional login expired"
+    if status == 429:
+        return False, "HTTP 429: rate limited"
+    if status is not None and status >= 400:
+        return False, f"HTTP {status}: request failed"
+    if "sciencedirect.com" not in final_url and ("login" in final_url.lower()
+                                                 or "carsi" in final_url.lower()
+                                                 or "idp" in final_url.lower()):
+        return False, f"HTTP {status}: redirected to login page, not PDF"
+    if body[:4] == b"%PDF" or "application/pdf" in ct:
+        return True, f"HTTP {status} · PDF"
+    if "text/html" in ct or head.lstrip().startswith((b"<!doctype", b"<html")):
+        if any(s in head for s in (b"sign in", b"login", b"log in", b"captcha")):
+            return False, f"HTTP {status}: login/challenge page (HTML), not PDF"
+        return False, f"HTTP {status}: HTML page returned, not PDF"
+    return False, f"HTTP {status}: response is not PDF (Content-Type: {ct[:40] or 'unknown'})"
 
 
 # ── Cross-platform user wait: signal file mechanism ───────────────────────
@@ -236,6 +395,7 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
     evaluate_reqs: dict = {}
     last_pdf_url = ""
     last_error = ""
+    last_http = ""
 
     try:
         send("Page.enable")
@@ -275,6 +435,9 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
                     bid = send("Fetch.getResponseBody", {"requestId": req_id})
                     fetch_body_reqs[bid] = req_id
                 elif req_id:
+                    # Status discrimination: remember non-PDF response HTTP status (403/429/login page etc.)
+                    if status is not None and (status >= 400 or status < 200):
+                        last_http = f"HTTP {status}: {req_url[:80]}"
                     send("Fetch.continueRequest", {"requestId": req_id})
             elif method == "Network.responseReceived":
                 p = msg.get("params", {})
@@ -335,7 +498,7 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
         except Exception:
             pass
 
-    return None, last_error or "network_pdf_not_captured"
+    return None, last_error or last_http or "network_pdf_not_captured"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -347,7 +510,7 @@ class ScienceDirectScraper:
     SEARCH_API = "https://www.sciencedirect.com/search/api"
 
     def __init__(self, cookies_file=None, use_browser_cookies=False, delay_range=(2, 5)):
-        self.session = curl_requests.Session(impersonate="chrome124")
+        self.session = curl_requests.Session(impersonate="chrome124", **_proxy_kwargs())
         self.delay_range = delay_range
         self._search_token = None
         self._cookie_dict = {}
@@ -430,7 +593,13 @@ class ScienceDirectScraper:
             resp = self.session.get(url, timeout=25,
                                     headers={"Cookie": init_cookie} if init_cookie else {})
             if resp.status_code != 200:
-                print(f"  [Warning] Search page returned HTTP {resp.status_code}")
+                low = (resp.text or "")[:2048].lower()
+                cf_signals = ("challenge-platform", "verify you are human",
+                              "just a moment", "are you a robot", "cf-browser-verification")
+                if "challenge" in str(resp.headers).lower() or any(s in low for s in cf_signals):
+                    print(f"  [Warning] Search page blocked by Cloudflare challenge (HTTP {resp.status_code}) → will fall back to CDP search")
+                else:
+                    print(f"  [Warning] Search page returned HTTP {resp.status_code}")
                 return None
 
             self._session_cookies = {}
@@ -449,7 +618,12 @@ class ScienceDirectScraper:
                 self._search_token = m.group(1)
                 return self._search_token
             else:
-                print("  [Warning] searchToken not found in page")
+                low = (resp.text or "")[:2048].lower()
+                if any(s in low for s in ("challenge-platform", "verify you are human",
+                                          "just a moment", "cf-browser-verification")):
+                    print("  [Warning] Search page returned Cloudflare challenge (no searchToken) → will fall back to CDP search")
+                else:
+                    print("  [Warning] searchToken not found (HTTP 200 but unexpected page)")
                 return None
         except Exception as e:
             print(f"  [Network error] {e}")
@@ -778,6 +952,59 @@ class ScienceDirectScraper:
             print(f"  [Warning] Failed to read Chrome cookies: {e}")
             return {}, ""
 
+    def _ensure_cookies_with_cdp(self):
+        """
+        Visit ScienceDirect via CDP Chrome to obtain complete cookies (incl. session).
+        Returns (cookie_header_str, needs_login).
+        Falls back to browser_cookie3 if CDP is unavailable.
+        On success, stores cookies in self._cookie_dict and applies them to the session.
+        """
+        try:
+            from playwright.sync_api import sync_playwright
+        except ImportError:
+            d, h = self._get_cookies_via_browser_cookie3()
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
+            return h, False
+
+        if not self._is_chrome_debug_ready():
+            print("  Debug port not ready, trying to launch Chrome…")
+            self._launch_chrome_with_debug()
+
+        if not self._is_chrome_debug_ready():
+            print("  [Warning] Could not start debug Chrome; using disk cookies (may lack session info)")
+            d, h = self._get_cookies_via_browser_cookie3()
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
+            return h, False
+
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(
+                f"http://127.0.0.1:{self.CHROME_DBG_PORT}"
+            )
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+
+            setup_page = ctx.new_page()
+            setup_page.add_init_script(self._STEALTH_SCRIPT)
+            try:
+                setup_page.goto(self.BASE_URL, timeout=20000, wait_until="domcontentloaded")
+                time.sleep(3)
+            except Exception:
+                pass
+
+            needs_login = False
+            if not self._check_sd_access(ctx):
+                needs_login = True
+            setup_page.close()
+
+            d, cookie_header = self._get_cookies_via_cdp(ctx)
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
+            return cookie_header, needs_login
+
     # ── DevTools PDF download (primary method, no Playwright required) ────────
 
     def download_pdfs_devtools(self, results, output_dir, debug_port=9222):
@@ -805,7 +1032,7 @@ class ScienceDirectScraper:
         pdf_dir = os.path.join(output_dir, "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
-        success = skip = fail = 0
+        success = skip = fail = existing = 0
 
         print(f"\n[DevTools PDF Download]  {total} papers → {pdf_dir}")
 
@@ -969,7 +1196,7 @@ class ScienceDirectScraper:
 
                 if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
                     print(f"  [{idx}/{total}] Already exists, skipping: {filename}")
-                    skip += 1
+                    existing += 1
                     continue
 
                 pdf_url = article.get("pdf_url") or ""
@@ -1030,7 +1257,8 @@ class ScienceDirectScraper:
         finally:
             close_tab(p_tab["id"])
 
-        print(f"\n[Done] Success: {success}  Failed: {fail}  Skipped: {skip}")
+        print(f"\n[Done] Success: {success}  Existing: {existing}  Failed: {fail}  Skipped: {skip}")
+        return success + existing
 
     # ── Chrome CDP utilities ──────────────────────────────────────────────────
 
@@ -1059,52 +1287,9 @@ class ScienceDirectScraper:
         3. Wait up to 40s for the debug port to become ready
         Returns the Popen object, or None on failure.
         """
-        import subprocess, shutil
+        import subprocess
 
-        if platform.system() == "Windows":
-            default_profile = os.path.expandvars(
-                r"%LOCALAPPDATA%\Google\Chrome\User Data\Default"
-            )
-        else:
-            default_profile = os.path.expanduser(
-                "~/Library/Application Support/Google/Chrome/Default"
-            )
-        tmp_default = os.path.join(self.CHROME_DBG_PROFILE, "Default")
-        os.makedirs(tmp_default, exist_ok=True)
-
-        files_to_copy = (
-            "Cookies", "Cookies-journal", "Preferences", "Secure Preferences",
-            "History", "Visited Links", "Web Data", "Login Data",
-        )
-        dirs_to_copy = (
-            "Network", "Local Storage", "Session Storage",
-            "IndexedDB", "SharedStorage", "WebStorage",
-        )
-
-        for fname in files_to_copy:
-            src = os.path.join(default_profile, fname)
-            dst = os.path.join(tmp_default, fname)
-            if os.path.exists(src):
-                try:
-                    shutil.copy2(src, dst)
-                except Exception as e:
-                    print(f"  [Warning] Could not copy {fname}: {e} (continuing)")
-
-        for dname in dirs_to_copy:
-            src = os.path.join(default_profile, dname)
-            dst = os.path.join(tmp_default, dname)
-            if os.path.exists(src):
-                try:
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                except Exception as e:
-                    print(f"  [Warning] Could not sync {dname}: {e} (continuing)")
-
-        for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            lf = os.path.join(self.CHROME_DBG_PROFILE, lock)
-            try:
-                os.remove(lf)
-            except FileNotFoundError:
-                pass
+        _prepare_debug_profile(self.CHROME_DBG_PROFILE)
 
         cmd = [
             self.CHROME_BIN,
@@ -1115,6 +1300,9 @@ class ScienceDirectScraper:
             "--no-first-run",
             "--no-default-browser-check",
         ]
+        proxy = _network_proxy()
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
 
         log_path = os.path.join(tempfile.gettempdir(), "chrome_debug.log")
         proc = None
@@ -1270,7 +1458,7 @@ class ScienceDirectScraper:
         pdf_dir = os.path.join(output_dir, "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
-        success = skip = fail = 0
+        success = skip = fail = existing = 0
 
         print(f"\n[Chrome PDF Download]  {total} papers → {pdf_dir}")
 
@@ -1319,7 +1507,7 @@ class ScienceDirectScraper:
             cookie_header = "; ".join(
                 f"{c['name']}={c['value']}" for c in browser_cookies
             )
-            dl_session = curl_requests.Session(impersonate="chrome124")
+            dl_session = curl_requests.Session(impersonate="chrome124", **_proxy_kwargs())
             _DL_HEADERS = {
                 "Cookie": cookie_header,
                 "User-Agent": (
@@ -1347,7 +1535,7 @@ class ScienceDirectScraper:
 
                 if os.path.exists(filepath):
                     print(f"  [{idx}/{total}] Already exists, skipping: {filename}")
-                    skip += 1
+                    existing += 1
                     continue
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
@@ -1365,16 +1553,18 @@ class ScienceDirectScraper:
                             pdf_url_from_search, headers=headers_a,
                             allow_redirects=True, timeout=60,
                         )
-                        ct = resp.headers.get("content-type", "")
-                        if "pdf" in ct.lower() or resp.content[:4] == b"%PDF":
+                        is_pdf, reason = _classify_pdf_response(resp)
+                        if is_pdf:
                             with open(filepath, "wb") as f:
                                 f.write(resp.content)
                             size_kb = os.path.getsize(filepath) // 1024
                             print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [direct]")
                             success += 1
                             downloaded = True
-                    except Exception:
-                        pass
+                        else:
+                            print(f"  [{idx}/{total}] Strategy A failed ({reason}), trying Strategy B…")
+                    except Exception as e:
+                        print(f"  [{idx}/{total}] Strategy A error ({e}), trying Strategy B…")
 
                 if downloaded:
                     if idx < total:
@@ -1432,15 +1622,15 @@ class ScienceDirectScraper:
                         pdf_assets_url, headers=headers_b,
                         allow_redirects=True, timeout=60,
                     )
-                    ct = resp.headers.get("content-type", "")
-                    if "pdf" in ct.lower() or resp.content[:4] == b"%PDF":
+                    is_pdf, reason = _classify_pdf_response(resp)
+                    if is_pdf:
                         with open(filepath, "wb") as f:
                             f.write(resp.content)
                         size_kb = os.path.getsize(filepath) // 1024
                         print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [CDP+direct]")
                         success += 1
                     else:
-                        print(f"  [{idx}/{total}] ✗ Non-PDF response ({ct[:30]}): {title_short[:35]}")
+                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
                         fail += 1
 
                 except Exception as e:
@@ -1454,13 +1644,14 @@ class ScienceDirectScraper:
                 if idx < total:
                     time.sleep(random.uniform(3, 6))
 
-        print(f"\n[Done] Success: {success}  Failed: {fail}  Skipped: {skip}")
+        print(f"\n[Done] Success: {success}  Existing: {existing}  Failed: {fail}  Skipped: {skip}")
         if chrome_proc is not None:
             print(f"\n  Note: Debug Chrome is still running (PID {chrome_proc.pid})")
             if platform.system() == "Windows":
                 print("  To close it: taskkill /F /IM chrome.exe")
             else:
                 print("  To close it: pkill -f 'Google Chrome'")
+        return success + existing
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1470,6 +1661,62 @@ class ScienceDirectScraper:
 # ──────────────────────────────────────────────────────────────────────────────
 
 CDP_PORT = 9222
+
+
+def _prepare_debug_profile(profile_dir):
+    """Copy key browser state from the default Chrome Profile into the debug profile.
+
+    Keeps the institutional login state consistent between the debug Chrome and the
+    user's normal Chrome. Shared by `_launch_chrome_with_debug` and
+    `_ensure_chrome_for_cdp` so both use the same profile dir (%TEMP%/chrome_dbg_profile).
+    """
+    import shutil
+
+    if platform.system() == "Windows":
+        default_profile = os.path.expandvars(
+            r"%LOCALAPPDATA%\Google\Chrome\User Data\Default"
+        )
+    else:
+        default_profile = os.path.expanduser(
+            "~/Library/Application Support/Google/Chrome/Default"
+        )
+    tmp_default = os.path.join(profile_dir, "Default")
+    os.makedirs(tmp_default, exist_ok=True)
+
+    files_to_copy = (
+        "Cookies", "Cookies-journal", "Preferences", "Secure Preferences",
+        "History", "Visited Links", "Web Data", "Login Data",
+    )
+    dirs_to_copy = (
+        "Network", "Local Storage", "Session Storage",
+        "IndexedDB", "SharedStorage", "WebStorage",
+    )
+
+    for fname in files_to_copy:
+        src = os.path.join(default_profile, fname)
+        dst = os.path.join(tmp_default, fname)
+        if os.path.exists(src):
+            try:
+                shutil.copy2(src, dst)
+            except Exception as e:
+                print(f"  [Warning] Could not copy {fname}: {e} (continuing)")
+
+    for dname in dirs_to_copy:
+        src = os.path.join(default_profile, dname)
+        dst = os.path.join(tmp_default, dname)
+        if os.path.exists(src):
+            try:
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            except Exception as e:
+                print(f"  [Warning] Could not sync {dname}: {e} (continuing)")
+
+    for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        lf = os.path.join(profile_dir, lock)
+        try:
+            os.remove(lf)
+        except FileNotFoundError:
+            pass
+
 
 def _chrome_debug_ready():
     """Check if Chrome debug port is open."""
@@ -1482,7 +1729,8 @@ def _chrome_debug_ready():
 
 
 def _ensure_chrome_for_cdp():
-    """Ensure Chrome debug port is available. Launch if needed. Returns True/False."""
+    """Ensure Chrome debug port is available (unified logged-in chrome_dbg_profile).
+    Launch if needed. Returns True/False."""
     if _chrome_debug_ready():
         print("  ✓ Chrome debug port ready")
         return True
@@ -1491,18 +1739,28 @@ def _ensure_chrome_for_cdp():
     try:
         if platform.system() == "Windows":
             chrome = os.environ.get("CHROME_BIN", "C:/Program Files/Google/Chrome/Application/chrome.exe")
+            if not os.path.exists(chrome):
+                alt = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")
+                if alt and os.path.exists(alt):
+                    chrome = alt
         else:
             chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        if not os.path.exists(chrome):
-            alt = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe") if platform.system() == "Windows" else ""
-            if alt and os.path.exists(alt):
-                chrome = alt
-        user_data = os.path.join(tempfile.gettempdir(), "chrome_sd_profile")
-        cmd = [chrome, f"--remote-debugging-port={CDP_PORT}", f"--user-data-dir={user_data}"]
-        if HAS_CDP:
-            proxy = _detect_proxy()
-            if proxy:
-                cmd.append(f"--proxy-server={proxy}")
+
+        profile_dir = os.path.join(tempfile.gettempdir(), "chrome_dbg_profile")
+        _prepare_debug_profile(profile_dir)  # copy default Profile cookies/state (avoid logged-out Chrome)
+
+        cmd = [
+            chrome,
+            f"--remote-debugging-port={CDP_PORT}",
+            f"--remote-allow-origins=http://127.0.0.1:{CDP_PORT}",
+            f"--user-data-dir={profile_dir}",
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        proxy = _network_proxy()
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(15):
             time.sleep(1)
@@ -1518,7 +1776,7 @@ def _ensure_chrome_for_cdp():
 
 
 def _save_results_always(scraper, results, base, output_dir, fmt="csv"):
-    """Always save results table (fallback when PDF download fails). Returns saved paths."""
+    """Save results table (info table). Returns saved paths."""
     paths = []
     if fmt in ("xlsx", "all"):
         scraper.save_to_xlsx(results, base + ".xlsx", output_dir)
@@ -1532,25 +1790,116 @@ def _save_results_always(scraper, results, base, output_dir, fmt="csv"):
     return paths
 
 
-def _pdf_download_fallback(scraper, results, output_dir):
-    """PDF download fallback: try CDP/DevTools → keep CSV table on failure."""
-    print("\n[PDF Download]")
-    if HAS_CDP and _chrome_debug_ready():
-        print("  Trying CDP PDF download…")
+def _count_valid_pdfs(output_dir):
+    """Count valid PDFs under output_dir/pdfs (non-empty and starting with %PDF)."""
+    pdf_dir = os.path.join(output_dir, "pdfs")
+    if not os.path.isdir(pdf_dir):
+        return 0
+    count = 0
+    for fname in os.listdir(pdf_dir):
+        if not fname.lower().endswith(".pdf"):
+            continue
+        fpath = os.path.join(pdf_dir, fname)
         try:
-            cdp_download_pdfs(results, output_dir)
-            return
-        except Exception as e:
-            print(f"  CDP PDF download failed: {e}")
-    else:
-        print("  Trying DevTools PDF download…")
-        try:
-            scraper.download_pdfs_devtools(results, output_dir)
-            return
-        except Exception as e:
-            print(f"  DevTools PDF download failed: {e}")
+            if os.path.getsize(fpath) > 0:
+                with open(fpath, "rb") as f:
+                    if f.read(4) == b"%PDF":
+                        count += 1
+        except Exception:
+            pass
+    return count
 
-    print("  ⚠️  PDF download failed — info table has been saved (see paths above)")
+
+def _report_pdf_outcome(output_dir):
+    """Print PDF download outcome based on actual files on disk; return valid PDF count."""
+    n = _count_valid_pdfs(output_dir)
+    pdf_dir = os.path.join(output_dir, "pdfs")
+    if n:
+        print(f"  ✓ PDF download complete: {n} paper(s) in {pdf_dir}")
+    else:
+        print("  ⚠️  No valid PDF files found (PDF not downloaded)")
+    return n
+
+
+def _build_outcome_summary(priority, pdf_count, output_dir, saved_paths):
+    """Build final summary text clearly stating PDF + info table vs info table only."""
+    lines = []
+    if priority == "table":
+        lines.append("Done! Outcome: info table only (PDF download skipped per your priority)")
+    elif priority == "pdf-only":
+        if pdf_count:
+            lines.append(f"Done! Outcome: PDF only, {pdf_count} paper(s) (info table not saved per your priority)")
+        else:
+            lines.append("Done! Outcome: none (PDF download failed, and info table not saved per your priority)")
+    else:
+        if pdf_count:
+            lines.append(f"Done! Outcome: {pdf_count} PDF(s) + info table")
+        else:
+            lines.append("Done! Outcome: info table only (no PDF downloaded)")
+    lines.append(f"Output directory: {output_dir}")
+    if pdf_count:
+        lines.append(f"PDF directory: {os.path.join(output_dir, 'pdfs')}")
+    if saved_paths:
+        lines.append("Info table: " + ", ".join(saved_paths))
+    elif priority != "pdf-only":
+        lines.append("Info table: not saved")
+    return "\n".join(lines)
+
+
+def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
+    """PDF download fallback chain: PDF first, degrade step by step.
+
+    Order (English version has no `download_pdfs` main method):
+      ① download_pdfs_via_chrome  (Strategy A pdf_url direct + Strategy B CDP click)
+      ② cdp_download_pdfs         (pure CDP printToPDF; ensure logged-in debug Chrome)
+      ③ download_pdfs_devtools    (websocket-client response capture)
+    Returns number of valid PDFs on disk (0 = no PDF, info table only).
+    """
+    print("\n[PDF Download]")
+
+    # ① Chrome download (Strategy A direct first + Strategy B CDP click)
+    if HAS_PLAYWRIGHT:
+        print("  Trying ① Chrome download (Strategy A pdf_url direct first)…")
+        try:
+            if scraper.download_pdfs_via_chrome(results, output_dir):
+                return _report_pdf_outcome(output_dir)
+        except Exception as e:
+            print(f"  ✗ ① error: {e}")
+    else:
+        print("  - Skip ①: playwright not installed")
+
+    # ② Pure CDP printToPDF (needs cdp_scraper + logged-in debug Chrome)
+    if HAS_CDP:
+        print("  Trying ② CDP PDF download…")
+        try:
+            if not _chrome_debug_ready():
+                _ensure_chrome_for_cdp()
+            if _chrome_debug_ready():
+                if cdp_download_pdfs(results, output_dir):
+                    return _report_pdf_outcome(output_dir)
+            else:
+                print("  ✗ ② Could not start Chrome debug mode")
+        except Exception as e:
+            print(f"  ✗ ② error: {e}")
+    else:
+        print("  - Skip ②: cdp_scraper.py unavailable")
+
+    # ③ DevTools websocket capture
+    if HAS_WEBSOCKET:
+        print("  Trying ③ DevTools PDF download…")
+        try:
+            if scraper.download_pdfs_devtools(results, output_dir):
+                return _report_pdf_outcome(output_dir)
+        except Exception as e:
+            print(f"  ✗ ③ error: {e}")
+    else:
+        print("  - Skip ③: websocket-client not installed")
+
+    if table_saved:
+        print("  ⚠️  All PDF download methods failed: info table only (CSV/XLSX/JSON, see paths above), no PDF downloaded")
+    else:
+        print("  ⚠️  All PDF download methods failed, and info table was not saved per your priority")
+    return 0
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1573,6 +1922,9 @@ def interactive_mode():
     print("  ScienceDirect Paper Scraper v2.1")
     print("=" * 60)
 
+    # ── Network detection: VPN/proxy first → ask user → domestic direct ──
+    _select_network(ask=_ask_network_choice)
+
     # ── Cookie: browser_cookie3 preferred → CDP fallback ──────────
     print("\n[Institutional Cookies — TLS preferred, CDP fallback]")
     print("  1. Auto-read from Chrome (recommended, TLS fingerprint first)")
@@ -1582,6 +1934,7 @@ def interactive_mode():
 
     cookies_file = None
     use_browser_cookies = False
+    use_cdp_cookies = False
     if cookie_choice == "1":
         if HAS_BROWSER_COOKIE3:
             use_browser_cookies = True
@@ -1589,19 +1942,32 @@ def interactive_mode():
             print("    Prerequisite: Log in to ScienceDirect via institutional account in Chrome first")
         else:
             print("  ⚠️  browser_cookie3 not installed, falling back to CDP")
-            print("    Launching Chrome debug mode to extract cookies…")
-            if _ensure_chrome_for_cdp():
-                print("  ✓ Chrome debug mode ready, cookies will be extracted via CDP")
+            print("    Will launch Chrome debug mode and extract complete cookies (incl. session) via CDP")
+            use_cdp_cookies = True
     elif cookie_choice == "2":
         cookies_file = _input_optional("  Cookie file path (e.g. cookies.json)")
 
     scraper = ScienceDirectScraper(cookies_file=cookies_file, use_browser_cookies=use_browser_cookies)
 
-    # Warn if browser cookies were empty
+    # browser_cookie3 unavailable/empty → actually extract cookies via CDP debug Chrome
+    if use_cdp_cookies or (cookie_choice == "1" and not scraper._cookie_dict):
+        if not use_cdp_cookies:
+            print("  ⚠️  browser_cookie3 returned no valid cookies; trying CDP extraction…")
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+            else:
+                print("  ⚠️  CDP could not extract cookies")
+            if needs_login:
+                print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
+        except Exception as e:
+            print(f"  ⚠️  CDP cookie extraction failed: {e}")
+
+    # Warn if browser cookies were still empty
     if cookie_choice == "1" and not scraper._cookie_dict:
         print("  ⚠️  No valid cookies read. Please verify Chrome is logged in to your institution.")
-        if not _chrome_debug_ready():
-            print("  Tip: run python extract_cookies_cdp.py to launch Chrome and extract cookies")
+        print("  Tip: run python extract_cookies_cdp.py to launch Chrome and extract cookies")
 
     # ── Search mode ───────────────────────────────────────────────────────────
     print("\n[Search Mode]")
@@ -1694,22 +2060,57 @@ def interactive_mode():
     base = "_".join(parts) + f"_{timestamp}"
     output_dir = os.path.join(custom_base, base)
 
-    # ── Always save info table (fallback guarantee) ───────────────────────────
-    print(f"\n[Saving info table] → {output_dir}")
-    _save_results_always(scraper, results, base, output_dir, fmt)
+    # ── Download priority: recommended PDF-first, but the user decides ──
+    print("\n[Download Priority]")
+    print("  Our recommended priority: PDF first; if PDF fails/no access, keep the info table (CSV/XLSX/JSON) as fallback.")
+    print("    1. Accept recommendation — PDF first, fall back to info table  [default]")
+    print("    2. Info table only (skip PDF download)")
+    print("    3. My own priority (please describe)")
+    prio_choice = input("  Choose [1/2/3, default 1]: ").strip() or "1"
+    priority = "pdf"  # pdf = recommended (PDF first + table fallback) | table | pdf-only
+    if prio_choice == "2":
+        priority = "table"
+    elif prio_choice == "3":
+        while True:
+            own = input("  Describe your priority (e.g. CSV only / PDF only / table first then PDF): ").strip()
+            low = own.lower().replace(" ", "")
+            if any(k in low for k in ("csvonly", "tableonly", "onlycsv", "onlytable",
+                                      "no pdf", "nopdf", "csv only", "table only",
+                                      "仅csv", "只要表格", "不要pdf")):
+                priority = "table"
+                break
+            if any(k in low for k in ("pdfonly", "onlypdf", "no table", "notable",
+                                      "no csv", "nocsv", "pdf only",
+                                      "仅pdf", "只要pdf", "不要表格")):
+                priority = "pdf-only"
+                break
+            if any(k in low for k in ("table first", "tablefirst", "csv first", "csvfirst",
+                                      "先表格", "先csv", "表格优先")):
+                priority = "pdf"
+                break
+            print("  Unrecognized priority. Please try again (e.g. CSV only / PDF only / table first then PDF)")
 
-    # ── PDF download (try, CSV already saved as fallback) ─────────────────────
-    print("\n[PDF Download]")
-    print("  1. Try to download PDFs (CDP preferred, bypasses Cloudflare)")
-    print("  2. Skip (info table only)")
-    dl_choice = input("  Choose [1/2, default 1]: ").strip() or "1"
-    if dl_choice == "1":
-        _pdf_download_fallback(scraper, results, output_dir)
+    # ── Save info table (per priority) ────────────────────────────────────────
+    saved_paths = []
+    if priority != "pdf-only":
+        print(f"\n[Saving info table] → {output_dir}")
+        saved_paths = _save_results_always(scraper, results, base, output_dir, fmt)
     else:
-        print(f"  PDF download skipped. Info table saved at: {output_dir}")
+        print("\n[Info table] Per your priority (PDF only): info table will NOT be saved")
+
+    # ── PDF download (per priority) ───────────────────────────────────────────
+    pdf_count = 0
+    if priority == "table":
+        print("\n[PDF Download] Per your priority (info table only): skipping PDF download")
+    else:
+        try:
+            pdf_count = _pdf_download_fallback(scraper, results, output_dir,
+                                               table_saved=(priority != "pdf-only")) or 0
+        except Exception as e:
+            print(f"  ✗ PDF download error: {e}")
 
     print(f"\n{'=' * 60}")
-    print(f"  Done! Results saved to: {output_dir}")
+    print(_build_outcome_summary(priority, pdf_count, output_dir, saved_paths))
     print(f"{'=' * 60}")
 
 
@@ -1732,10 +2133,11 @@ Examples:
   python sd_scraper_en.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --download-pdfs
 
 Fallback strategy:
-  Cookies: browser_cookie3 (preferred) → CDP Chrome launch (fallback)
+  Cookies: browser_cookie3 from disk (preferred) → CDP real Chrome extraction (incl. session)
   Search:  curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when JS Challenge blocks)
-  PDF:     CDP printToPDF / curl_cffi direct → info table CSV (auto-saved on failure)
-  Output:  current directory (default) → --output custom path
+  PDF:     Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
+  Output:  launch directory (default) → --output custom path (user-specified has highest priority)
+  Network: auto-detect VPN/proxy (preferred) → ask user if undetected → domestic direct
         """,
     )
     parser.add_argument("--interactive", action="store_true", help="Launch interactive wizard")
@@ -1763,8 +2165,13 @@ Fallback strategy:
     parser.add_argument("--cookies",       help="Path to a cookie JSON file")
     parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default="xlsx")
     parser.add_argument("--download-pdfs", action="store_true",
-                        help="Download PDFs after saving the paper list")
-    parser.add_argument("--output",        help="Output directory (default: current working directory)")
+                        help="Download PDFs (equivalent to --priority pdf)")
+    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default="pdf",
+                        help="Download priority: pdf=PDF first (fallback to info table, default) / table=info table only / pdf-only=PDF only without info table")
+    parser.add_argument("--proxy",         help="VPN/proxy URL (e.g. http://127.0.0.1:7897), takes precedence over auto-detect")
+    parser.add_argument("--network",       choices=["vpn", "direct"],
+                        help="Network mode: vpn=use VPN/proxy / direct=domestic direct")
+    parser.add_argument("--output",        help="Output directory (default: current working directory at launch; highest priority)")
     parser.add_argument("--filename",      help="Custom output filename (without extension)")
     return parser
 
@@ -1786,15 +2193,31 @@ def main():
         parser.print_help()
         return
 
-    # ── Cookie: browser_cookie3 preferred ──────────────────────────
+    # ── Network detection: VPN/proxy first → ask user → domestic direct ──
+    _select_network(ask=_ask_network_choice, cli_proxy=args.proxy,
+                    cli_network=args.network)
+
+    # ── Cookie: browser_cookie3 preferred → CDP fallback ────────────
     scraper = ScienceDirectScraper(
         cookies_file=args.cookies,
         use_browser_cookies=args.browser_cookies
     )
 
     if not scraper._cookie_dict and args.browser_cookies:
-        print("  ⚠️  No valid cookies read. Please verify Chrome is logged in to your institution.")
-        print("  Tip: run python extract_cookies_cdp.py to launch Chrome and extract cookies")
+        if HAS_BROWSER_COOKIE3:
+            print("  ⚠️  No valid cookies from browser_cookie3; trying CDP extraction…")
+        else:
+            print("  ⚠️  browser_cookie3 not installed; trying CDP extraction…")
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+            else:
+                print("  ⚠️  CDP could not extract cookies; verify Chrome is logged in to your institution")
+            if needs_login:
+                print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
+        except Exception as e:
+            print(f"  ⚠️  CDP cookie extraction failed: {e}")
 
     if args.open_browser_login:
         ok = scraper.open_chrome_for_login(keep_page_open=True)
@@ -1874,17 +2297,30 @@ def main():
         if args.journal: parts.append(args.journal.replace(" ", "_")[:20])
         base = "_".join(parts) + f"_{timestamp}"
 
-    # ── Always save info table (fallback guarantee) ─────────────────
-    _save_results_always(scraper, results, base, output_dir, args.format)
+    # ── Download priority: --priority (user-specified) wins; default PDF-first ──
+    priority = args.priority
 
-    # ── PDF download (try, table already saved as fallback) ────────
-    if args.download_pdfs:
-        _pdf_download_fallback(scraper, results, output_dir)
+    # ── Save info table (per priority) ─────────────────────────────
+    saved_paths = []
+    if priority != "pdf-only":
+        saved_paths = _save_results_always(scraper, results, base, output_dir, args.format)
     else:
-        print(f"\n[Note] --download-pdfs not specified, info table only.")
-        print(f"  Table saved at: {output_dir}")
+        print("\n[Info table] Per priority (PDF only): info table will NOT be saved")
 
-    print(f"\nDone! Results saved to: {output_dir}")
+    # ── PDF download (per priority) ────────────────────────────────
+    pdf_count = 0
+    if priority == "table":
+        print("\n[PDF Download] Per priority (info table only): skipping PDF download")
+    else:
+        try:
+            pdf_count = _pdf_download_fallback(scraper, results, output_dir,
+                                               table_saved=(priority != "pdf-only")) or 0
+        except Exception as e:
+            print(f"  ✗ PDF download error: {e}")
+
+    print(f"\n{'=' * 60}")
+    print(_build_outcome_summary(priority, pdf_count, output_dir, saved_paths))
+    print(f"{'=' * 60}")
 
 
 if __name__ == "__main__":

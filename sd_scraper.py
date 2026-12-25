@@ -2,10 +2,12 @@
 """ScienceDirect 论文抓取工具 v2.1 — TLS指纹优先，自动降级CDP。
 
 降级策略:
-  Cookie: browser_cookie3（优先）→ CDP Chrome启动（降级）
+  Cookie: browser_cookie3 读磁盘（优先）→ CDP 真实 Chrome 提取（含 session）
   搜索:  curl_cffi TLS指纹（优先）→ CDP真实Chrome（被拦截时）
-  PDF:   CDP/直连下载（优先）→ 信息表格CSV（失败时自动保留）
-  输出:  当前目录（默认）→ --output 指定路径
+  PDF:   Chrome下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
+         → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
+  输出:  启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
+  网络:  自动检测 VPN/代理（优先）→ 检测不到时询问使用者 → 国内直连
 
 用法:
     python sd_scraper.py                                    # 交互式向导
@@ -45,12 +47,170 @@ try:
 except ImportError:
     HAS_OPENPYXL = False
 
+# PDF 下载方法的可选依赖（用于选择降级链起点）
+try:
+    import playwright  # noqa: F401
+    HAS_PLAYWRIGHT = True
+except ImportError:
+    HAS_PLAYWRIGHT = False
+
+try:
+    import websocket  # noqa: F401
+    HAS_WEBSOCKET = True
+except ImportError:
+    HAS_WEBSOCKET = False
+
 # CDP 降级导入（用于 curl_cffi 被 Cloudflare JS Challenge 拦截时）
 try:
-    from cdp_scraper import cdp_search, cdp_download_pdfs, _save_csv as _cdp_save_csv, _detect_proxy
+    from cdp_scraper import (
+        cdp_search, cdp_download_pdfs, _save_csv as _cdp_save_csv,
+        _detect_proxy, _detect_network_mode,
+    )
     HAS_CDP = True
 except ImportError:
     HAS_CDP = False
+
+    def _detect_proxy():
+        return None
+
+    def _detect_network_mode(verbose=False):
+        return None, None, None
+
+
+# ── 网络模式选择（VPN/代理 优先 → 询问使用者 → 国内直连）────────────────────
+
+_NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vpn-tun"|"direct"}
+
+
+def _select_network(ask=None, cli_proxy=None, cli_network=None):
+    """确定本次运行使用的网络方式并缓存。
+
+    优先级：
+      1. 命令行/调用方显式指定（--proxy / --network / 交互输入）
+      2. 自动检测到的 VPN/代理接口（VPN 优先）
+      3. 未检测到 → 主动询问使用者（ask 为询问函数，返回 ("proxy", url)|("vpn-tun", None)|("direct", None)）
+      4. 实在没有 → 国内直连
+    返回 {"proxy", "label", "mode"}。
+    """
+    if _NETWORK_SELECTION:
+        return _NETWORK_SELECTION
+
+    proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
+
+    if cli_proxy:
+        proxy = cli_proxy.strip()
+        if "://" not in proxy:
+            proxy = "http://" + proxy
+        result = {"proxy": proxy, "mode": "proxy",
+                  "label": f"使用者指定 VPN/代理 — 通过 {proxy}"}
+    elif cli_network == "direct":
+        result = {"proxy": None, "mode": "direct",
+                  "label": "国内网络直连 — 使用者指定不使用代理"}
+    elif cli_network == "vpn" and not proxy:
+        result = {"proxy": None, "mode": "vpn-tun",
+                  "label": "VPN 模式 — 使用者指定（未检测到 HTTP 代理地址，按系统 VPN 路由）"}
+    elif proxy:
+        result = {"proxy": proxy, "mode": "proxy", "label": label}
+    elif vpn_adapter:
+        result = {"proxy": None, "mode": "vpn-tun", "label": label}
+    elif ask is not None:
+        choice = ask()
+        if choice[0] == "proxy" and choice[1]:
+            p = choice[1].strip()
+            if "://" not in p:
+                p = "http://" + p
+            result = {"proxy": p, "mode": "proxy",
+                      "label": f"VPN/代理网络 — 通过 {p}（来源: 使用者提供）"}
+        elif choice[0] == "vpn-tun":
+            result = {"proxy": None, "mode": "vpn-tun",
+                      "label": "VPN 虚拟网卡模式 — 使用者确认（未检测到 HTTP 代理地址）"}
+        else:
+            result = {"proxy": None, "mode": "direct",
+                      "label": "国内网络直连 — 未检测到代理/VPN 网卡，且使用者确认使用国内网络"}
+    else:
+        result = {"proxy": None, "mode": "direct",
+                  "label": "国内网络直连 — 未检测到 HTTP 代理或 VPN 虚拟网卡"}
+
+    _NETWORK_SELECTION.update(result)
+    print(f"[网络检测] {result['label']}")
+    return _NETWORK_SELECTION
+
+
+def _network_proxy():
+    """返回本次运行选定的代理 URL（无代理时返回 None）。"""
+    if not _NETWORK_SELECTION:
+        _select_network()
+    return _NETWORK_SELECTION.get("proxy")
+
+
+def _ask_network_choice():
+    """未检测到 VPN/代理接口时，主动询问使用者使用哪种网络。"""
+    print("\n[网络检测] 未自动检测到 VPN/代理接口（无代理环境变量、系统代理或 VPN 虚拟网卡）。")
+    print("  请确认您的网络环境:")
+    print("    1. 使用 VPN/代理（可选：输入代理地址如 http://127.0.0.1:7897；直接回车 = TUN 模式）")
+    print("    2. 国内网络直连")
+    try:
+        raw = input("  请选择 [1/2，默认 2]: ").strip()
+    except EOFError:
+        print("  （非交互环境，按国内网络直连继续；如需 VPN 请加 --proxy 地址 或 --network vpn）")
+        return ("direct", None)
+    if raw in ("1", "vpn", "VPN", "代理"):
+        try:
+            addr = input("  代理地址（直接回车表示 TUN 模式）: ").strip()
+        except EOFError:
+            addr = ""
+        if addr:
+            return ("proxy", addr)
+        return ("vpn-tun", None)
+    return ("direct", None)
+
+
+def _proxy_kwargs():
+    """curl_cffi Session 的代理参数（检测/选择到代理时注入，否则直连）。"""
+    proxy = _network_proxy()
+    return {"proxy": proxy} if proxy else {}
+
+
+# ── 响应状态辨别 ──────────────────────────────────────────────────────────────
+
+def _classify_pdf_response(resp):
+    """根据 HTTP 状态码 / 响应头 / 正文内容辨别响应是否为真实 PDF。
+
+    返回 (is_pdf: bool, reason: str)，reason 可直接打印给使用者。
+    """
+    status = getattr(resp, "status_code", None)
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        ct = (headers.get("content-type", "") or "").lower()
+        cf_mitigated = (headers.get("cf-mitigated", "") or "").lower()
+    except Exception:
+        ct = cf_mitigated = ""
+    body = getattr(resp, "content", b"") or b""
+    head = body[:2048].lower()
+    final_url = str(getattr(resp, "url", "") or "")
+
+    challenge_signals = (b"challenge-platform", b"verify you are human",
+                         b"are you a robot", b"cf-browser-verification",
+                         b"just a moment")
+    if "challenge" in cf_mitigated or any(s in head for s in challenge_signals):
+        return False, f"HTTP {status}：Cloudflare 风控/人机验证页（HTML），非 PDF"
+    if status in (401, 403):
+        return False, f"HTTP {status}：无下载权限或机构登录已过期"
+    if status == 429:
+        return False, "HTTP 429：请求过于频繁，被限流"
+    if status is not None and status >= 400:
+        return False, f"HTTP {status}：请求失败"
+    if "sciencedirect.com" not in final_url and ("login" in final_url.lower()
+                                                 or "carsi" in final_url.lower()
+                                                 or "idp" in final_url.lower()):
+        return False, f"HTTP {status}：被重定向到登录页，非 PDF"
+    if body[:4] == b"%PDF" or "application/pdf" in ct:
+        return True, f"HTTP {status} · PDF"
+    if "text/html" in ct or head.lstrip().startswith((b"<!doctype", b"<html")):
+        if any(s in head for s in (b"sign in", b"login", b"log in", b"captcha")):
+            return False, f"HTTP {status}：返回登录页/人机验证页（HTML），非 PDF"
+        return False, f"HTTP {status}：返回 HTML 页面，非 PDF"
+    return False, f"HTTP {status}：响应不是 PDF（Content-Type: {ct[:40] or '未知'}）"
 
 
 # ── 跨平台用户等待：信号文件机制 ──────────────────────────────────────────────
@@ -264,6 +424,7 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
     evaluate_reqs: dict = {}    # {rpc_id: "block_check"}
     last_pdf_url = ""
     last_error = ""
+    last_http = ""
 
     try:
         send("Page.enable")
@@ -304,6 +465,9 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
                     bid = send("Fetch.getResponseBody", {"requestId": req_id})
                     fetch_body_reqs[bid] = req_id
                 elif req_id:
+                    # 状态辨别：记录非 PDF 响应的 HTTP 状态码（403/429/登录页等）
+                    if status is not None and (status >= 400 or status < 200):
+                        last_http = f"HTTP {status}: {req_url[:80]}"
                     send("Fetch.continueRequest", {"requestId": req_id})
             elif method == "Network.responseReceived":
                 p = msg.get("params", {})
@@ -364,7 +528,7 @@ def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
         except Exception:
             pass
 
-    return None, last_error or "network_pdf_not_captured"
+    return None, last_error or last_http or "network_pdf_not_captured"
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -376,7 +540,7 @@ class ScienceDirectScraper:
     SEARCH_API = "https://www.sciencedirect.com/search/api"
 
     def __init__(self, cookies_file=None, use_browser_cookies=False, delay_range=(2, 5)):
-        self.session = curl_requests.Session(impersonate="chrome124")
+        self.session = curl_requests.Session(impersonate="chrome124", **_proxy_kwargs())
         self.delay_range = delay_range
         self._search_token = None
         self._cookie_dict = {}     # 机构 cookie（来自 Chrome/文件，用于 PDF 下载）
@@ -463,7 +627,13 @@ class ScienceDirectScraper:
             resp = self.session.get(url, timeout=25,
                                     headers={"Cookie": init_cookie} if init_cookie else {})
             if resp.status_code != 200:
-                print(f"  [警告] 获取搜索页面失败 HTTP {resp.status_code}")
+                low = (resp.text or "")[:2048].lower()
+                cf_signals = ("challenge-platform", "verify you are human",
+                              "just a moment", "are you a robot", "cf-browser-verification")
+                if "challenge" in str(resp.headers).lower() or any(s in low for s in cf_signals):
+                    print(f"  [警告] 搜索页面被 Cloudflare 风控/人机验证拦截（HTTP {resp.status_code}）→ 稍后将降级到 CDP 搜索")
+                else:
+                    print(f"  [警告] 获取搜索页面失败 HTTP {resp.status_code}")
                 return None
 
             # 收集服务器下发的 cookie
@@ -484,7 +654,12 @@ class ScienceDirectScraper:
                 self._search_token = m.group(1)
                 return self._search_token
             else:
-                print("  [警告] 页面中未找到 searchToken")
+                low = (resp.text or "")[:2048].lower()
+                if any(s in low for s in ("challenge-platform", "verify you are human",
+                                          "just a moment", "cf-browser-verification")):
+                    print("  [警告] 搜索页面返回 Cloudflare 风控页（无 searchToken）→ 稍后将降级到 CDP 搜索")
+                else:
+                    print("  [警告] 页面中未找到 searchToken（HTTP 200 但非预期页面）")
                 return None
         except Exception as e:
             print(f"  [网络错误] {e}")
@@ -866,11 +1041,15 @@ class ScienceDirectScraper:
         用 CDP Chrome 访问 ScienceDirect 主页，获取包含 session cookies 的完整 Cookie。
         返回 (cookie_header_str, needs_login)。
         若 CDP 不可用，退回到 browser_cookie3。
+        成功时把 Cookie 写入 self._cookie_dict 并应用到搜索 session。
         """
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
-            _, h = self._get_cookies_via_browser_cookie3()
+            d, h = self._get_cookies_via_browser_cookie3()
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
             return h, False
 
         if not self._is_chrome_debug_ready():
@@ -879,7 +1058,10 @@ class ScienceDirectScraper:
 
         if not self._is_chrome_debug_ready():
             print("  [警告] 无法启动调试 Chrome，使用磁盘 Cookie（可能缺少 session 信息）")
-            _, h = self._get_cookies_via_browser_cookie3()
+            d, h = self._get_cookies_via_browser_cookie3()
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
             return h, False
 
         with sync_playwright() as p:
@@ -899,13 +1081,14 @@ class ScienceDirectScraper:
 
             # 检查是否有机构访问（防止 session 过期）
             needs_login = False
-            if self._cookie_dict or HAS_BROWSER_COOKIE3:
-                test_pii = None
-                if not self._check_sd_access(ctx):
-                    needs_login = True
+            if not self._check_sd_access(ctx):
+                needs_login = True
             setup_page.close()
 
-            _, cookie_header = self._get_cookies_via_cdp(ctx)
+            d, cookie_header = self._get_cookies_via_cdp(ctx)
+            if d:
+                self._cookie_dict.update(d)
+                self._apply_cookie_header()
             return cookie_header, needs_login
 
     def download_pdfs(self, results, output_dir):
@@ -947,7 +1130,7 @@ class ScienceDirectScraper:
         pdf_dir = os.path.join(output_dir, "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
-        success = skip = fail = 0
+        success = skip = fail = existing = 0
 
         print(f"\n[PDF 下载]  共 {total} 篇，保存至 {pdf_dir}")
 
@@ -990,7 +1173,7 @@ class ScienceDirectScraper:
 
             # 提取 cookies，用于 curl_cffi 最终下载
             _, cookie_header = self._get_cookies_via_cdp(ctx)
-            dl_session = curl_requests.Session(impersonate="chrome124")
+            dl_session = curl_requests.Session(impersonate="chrome124", **_proxy_kwargs())
             _DL_HEADERS = {
                 "Cookie": cookie_header,
                 "User-Agent": (
@@ -1021,7 +1204,7 @@ class ScienceDirectScraper:
 
                 if os.path.exists(filepath):
                     print(f"  [{idx}/{total}] 已存在，跳过: {filename}")
-                    skip += 1
+                    existing += 1
                     continue
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
@@ -1094,15 +1277,15 @@ class ScienceDirectScraper:
                         pdf_assets_url, headers=headers,
                         allow_redirects=True, timeout=90,
                     )
-                    ct = resp.headers.get("content-type", "")
-                    if "pdf" in ct.lower() or resp.content[:4] == b"%PDF":
+                    is_pdf, reason = _classify_pdf_response(resp)
+                    if is_pdf:
                         with open(filepath, "wb") as f:
                             f.write(resp.content)
                         size_kb = len(resp.content) // 1024
                         print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
                         success += 1
                     else:
-                        print(f"  [{idx}/{total}] ✗ 非 PDF 响应（{ct[:40]}）: {title_short[:35]}")
+                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
                         fail += 1
                 except Exception as e:
                     print(f"  [{idx}/{total}] ✗ 下载异常: {title_short[:35]}  ({e})")
@@ -1111,7 +1294,8 @@ class ScienceDirectScraper:
                 if idx < total:
                     time.sleep(random.uniform(5, 10))
 
-        print(f"\n[完成] 成功: {success}  失败: {fail}  跳过: {skip}")
+        print(f"\n[完成] 成功: {success}  已存在: {existing}  失败: {fail}  跳过: {skip}")
+        return success + existing
 
     # ── DevTools PDF 下载（主要方法，无需 Playwright）────────────────────────
 
@@ -1139,7 +1323,7 @@ class ScienceDirectScraper:
         pdf_dir = os.path.join(output_dir, "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
-        success = skip = fail = 0
+        success = skip = fail = existing = 0
 
         print(f"\n[DevTools PDF 下载]  共 {total} 篇，保存至 {pdf_dir}")
 
@@ -1318,7 +1502,7 @@ class ScienceDirectScraper:
 
                 if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
                     print(f"  [{idx}/{total}] 已存在，跳过: {filename}")
-                    skip += 1
+                    existing += 1
                     continue
 
                 pdf_url = article.get("pdf_url") or ""
@@ -1384,7 +1568,8 @@ class ScienceDirectScraper:
         finally:
             close_tab(p_tab["id"])
 
-        print(f"\n[完成] 成功: {success}  失败: {fail}  跳过: {skip}")
+        print(f"\n[完成] 成功: {success}  已存在: {existing}  失败: {fail}  跳过: {skip}")
+        return success + existing
 
     # ── Chrome CDP（保留为备用，调试用）──────────────────────────────────────
 
@@ -1413,66 +1598,9 @@ class ScienceDirectScraper:
         3. 最多等待 40s，直到调试端口就绪
         返回 Popen 对象，失败返回 None
         """
-        import subprocess, shutil
+        import subprocess
 
-        if platform.system() == "Windows":
-            default_profile = os.path.expandvars(
-                r"%LOCALAPPDATA%\Google\Chrome\User Data\Default"
-            )
-        else:
-            default_profile = os.path.expanduser(
-                "~/Library/Application Support/Google/Chrome/Default"
-            )
-        tmp_default = os.path.join(self.CHROME_DBG_PROFILE, "Default")
-        os.makedirs(tmp_default, exist_ok=True)
-
-        # 不只复制 Cookies，还同步一部分浏览器状态。
-        # 否则调试 Chrome 只有 cookie，没有本地浏览器指纹/状态，容易被站点识别为异常环境。
-        files_to_copy = (
-            "Cookies",
-            "Cookies-journal",
-            "Preferences",
-            "Secure Preferences",
-            "History",
-            "Visited Links",
-            "Web Data",
-            "Login Data",
-        )
-        dirs_to_copy = (
-            "Network",
-            "Local Storage",
-            "Session Storage",
-            "IndexedDB",
-            "SharedStorage",
-            "WebStorage",
-        )
-
-        # macOS Chrome 使用系统钥匙串加密 cookie，同一台机器上可正常解密
-        for fname in files_to_copy:
-            src = os.path.join(default_profile, fname)
-            dst = os.path.join(tmp_default, fname)
-            if os.path.exists(src):
-                try:
-                    shutil.copy2(src, dst)
-                except Exception as e:
-                    print(f"  [警告] 复制 {fname} 失败：{e}（将继续，可能需要手动登录）")
-
-        for dname in dirs_to_copy:
-            src = os.path.join(default_profile, dname)
-            dst = os.path.join(tmp_default, dname)
-            if os.path.exists(src):
-                try:
-                    shutil.copytree(src, dst, dirs_exist_ok=True)
-                except Exception as e:
-                    print(f"  [警告] 同步目录 {dname} 失败：{e}（将继续）")
-
-        # 仅清理调试 profile 的残留锁文件，不影响用户正在使用的 Chrome。
-        for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
-            lf = os.path.join(self.CHROME_DBG_PROFILE, lock)
-            try:
-                os.remove(lf)
-            except FileNotFoundError:
-                pass
+        _prepare_debug_profile(self.CHROME_DBG_PROFILE)
 
         cmd = [
             self.CHROME_BIN,
@@ -1483,6 +1611,9 @@ class ScienceDirectScraper:
             "--no-first-run",
             "--no-default-browser-check",
         ]
+        proxy = _network_proxy()
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
 
         log_path = os.path.join(tempfile.gettempdir(), "chrome_debug.log")
         proc = None
@@ -1651,7 +1782,7 @@ class ScienceDirectScraper:
         pdf_dir = os.path.join(output_dir, "pdfs")
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
-        success = skip = fail = 0
+        success = skip = fail = existing = 0
 
         print(f"\n[Chrome PDF 下载]  共 {total} 篇，保存至 {pdf_dir}")
 
@@ -1706,7 +1837,7 @@ class ScienceDirectScraper:
             cookie_header = "; ".join(
                 f"{c['name']}={c['value']}" for c in browser_cookies
             )
-            dl_session = curl_requests.Session(impersonate="chrome124")
+            dl_session = curl_requests.Session(impersonate="chrome124", **_proxy_kwargs())
             _DL_HEADERS = {
                 "Cookie": cookie_header,
                 "User-Agent": (
@@ -1734,7 +1865,7 @@ class ScienceDirectScraper:
 
                 if os.path.exists(filepath):
                     print(f"  [{idx}/{total}] 已存在，跳过: {filename}")
-                    skip += 1
+                    existing += 1
                     continue
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
@@ -1756,16 +1887,18 @@ class ScienceDirectScraper:
                             allow_redirects=True,
                             timeout=60,
                         )
-                        ct = resp.headers.get("content-type", "")
-                        if "pdf" in ct.lower() or resp.content[:4] == b"%PDF":
+                        is_pdf, reason = _classify_pdf_response(resp)
+                        if is_pdf:
                             with open(filepath, "wb") as f:
                                 f.write(resp.content)
                             size_kb = os.path.getsize(filepath) // 1024
                             print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [直连]")
                             success += 1
                             downloaded = True
-                    except Exception:
-                        pass  # 静默失败，回退到策略 B
+                        else:
+                            print(f"  [{idx}/{total}] 策略A直连未成功（{reason}），尝试策略B…")
+                    except Exception as e:
+                        print(f"  [{idx}/{total}] 策略A直连异常（{e}），尝试策略B…")
 
                 if downloaded:
                     if idx < total:
@@ -1831,15 +1964,15 @@ class ScienceDirectScraper:
                         allow_redirects=True,
                         timeout=60,
                     )
-                    ct = resp.headers.get("content-type", "")
-                    if "pdf" in ct.lower() or resp.content[:4] == b"%PDF":
+                    is_pdf, reason = _classify_pdf_response(resp)
+                    if is_pdf:
                         with open(filepath, "wb") as f:
                             f.write(resp.content)
                         size_kb = os.path.getsize(filepath) // 1024
                         print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [CDP+直连]")
                         success += 1
                     else:
-                        print(f"  [{idx}/{total}] ✗ 响应非 PDF（{ct[:30]}）: {title_short[:35]}")
+                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
                         fail += 1
 
                 except Exception as e:
@@ -1853,13 +1986,14 @@ class ScienceDirectScraper:
                 if idx < total:
                     time.sleep(random.uniform(3, 6))
 
-        print(f"\n[完成] 成功: {success}  失败: {fail}  跳过: {skip}")
+        print(f"\n[完成] 成功: {success}  已存在: {existing}  失败: {fail}  跳过: {skip}")
         if chrome_proc is not None:
             print(f"\n  提示：调试用的 Chrome 仍在运行 (PID {chrome_proc.pid})")
             if platform.system() == "Windows":
                 print("  如需关闭：taskkill /F /IM chrome.exe")
             else:
                 print("  如需关闭：pkill -f 'Google Chrome'")
+        return success + existing
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1869,6 +2003,76 @@ class ScienceDirectScraper:
 # ──────────────────────────────────────────────────────────────────────────────
 
 CDP_PORT = 9222
+
+
+def _prepare_debug_profile(profile_dir):
+    """把默认 Chrome Profile 的关键状态复制到调试 Profile 目录。
+
+    这样通过调试端口启动的 Chrome 与用户日常浏览器一致，保留机构账号登录态；
+    `_launch_chrome_with_debug` 与 `_ensure_chrome_for_cdp` 共用本函数，确保
+    调试 Chrome 的 Profile 目录统一（%TEMP%/chrome_dbg_profile）。
+    """
+    import shutil
+
+    if platform.system() == "Windows":
+        default_profile = os.path.expandvars(
+            r"%LOCALAPPDATA%\Google\Chrome\User Data\Default"
+        )
+    else:
+        default_profile = os.path.expanduser(
+            "~/Library/Application Support/Google/Chrome/Default"
+        )
+    tmp_default = os.path.join(profile_dir, "Default")
+    os.makedirs(tmp_default, exist_ok=True)
+
+    # 不只复制 Cookies，还同步一部分浏览器状态。
+    # 否则调试 Chrome 只有 cookie，没有本地浏览器指纹/状态，容易被站点识别为异常环境。
+    files_to_copy = (
+        "Cookies",
+        "Cookies-journal",
+        "Preferences",
+        "Secure Preferences",
+        "History",
+        "Visited Links",
+        "Web Data",
+        "Login Data",
+    )
+    dirs_to_copy = (
+        "Network",
+        "Local Storage",
+        "Session Storage",
+        "IndexedDB",
+        "SharedStorage",
+        "WebStorage",
+    )
+
+    # macOS Chrome 使用系统钥匙串加密 cookie，同一台机器上可正常解密
+    for fname in files_to_copy:
+        src = os.path.join(default_profile, fname)
+        dst = os.path.join(tmp_default, fname)
+        if os.path.exists(src):
+            try:
+                shutil.copy2(src, dst)
+            except Exception as e:
+                print(f"  [警告] 复制 {fname} 失败：{e}（将继续，可能需要手动登录）")
+
+    for dname in dirs_to_copy:
+        src = os.path.join(default_profile, dname)
+        dst = os.path.join(tmp_default, dname)
+        if os.path.exists(src):
+            try:
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            except Exception as e:
+                print(f"  [警告] 同步目录 {dname} 失败：{e}（将继续）")
+
+    # 仅清理调试 profile 的残留锁文件，不影响用户正在使用的 Chrome。
+    for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+        lf = os.path.join(profile_dir, lock)
+        try:
+            os.remove(lf)
+        except FileNotFoundError:
+            pass
+
 
 def _chrome_debug_ready():
     """检查 Chrome 调试端口是否已开启。"""
@@ -1881,7 +2085,8 @@ def _chrome_debug_ready():
 
 
 def _ensure_chrome_for_cdp():
-    """确保 Chrome 调试端口可用。若未开启则尝试启动。返回 True/False。"""
+    """确保 Chrome 调试端口可用（统一使用带登录态的 chrome_dbg_profile）。
+    若未开启则尝试启动。返回 True/False。"""
     if _chrome_debug_ready():
         print("  ✓ Chrome 调试端口已就绪")
         return True
@@ -1890,19 +2095,28 @@ def _ensure_chrome_for_cdp():
     try:
         if platform.system() == "Windows":
             chrome = os.environ.get("CHROME_BIN", "C:/Program Files/Google/Chrome/Application/chrome.exe")
+            if not os.path.exists(chrome):
+                alt = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe")
+                if alt and os.path.exists(alt):
+                    chrome = alt
         else:
             chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        if not os.path.exists(chrome):
-            alt = os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe") if platform.system() == "Windows" else ""
-            if alt and os.path.exists(alt):
-                chrome = alt
-        user_data = os.path.join(tempfile.gettempdir(), "chrome_sd_profile")
-        cmd = [chrome, f"--remote-debugging-port={CDP_PORT}", f"--user-data-dir={user_data}"]
-        # 自动检测代理
-        if HAS_CDP:
-            proxy = _detect_proxy()
-            if proxy:
-                cmd.append(f"--proxy-server={proxy}")
+
+        profile_dir = os.path.join(tempfile.gettempdir(), "chrome_dbg_profile")
+        _prepare_debug_profile(profile_dir)  # 复制默认 Profile 的 Cookie/状态，避免未登录
+
+        cmd = [
+            chrome,
+            f"--remote-debugging-port={CDP_PORT}",
+            f"--remote-allow-origins=http://127.0.0.1:{CDP_PORT}",
+            f"--user-data-dir={profile_dir}",
+            "--disable-blink-features=AutomationControlled",
+            "--no-first-run",
+            "--no-default-browser-check",
+        ]
+        proxy = _network_proxy()
+        if proxy:
+            cmd.append(f"--proxy-server={proxy}")
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(15):
             time.sleep(1)
@@ -1918,7 +2132,7 @@ def _ensure_chrome_for_cdp():
 
 
 def _save_results_always(scraper, results, base, output_dir, fmt="csv"):
-    """始终保存搜索结果表格（PDF失败时的降级信息）。返回保存的文件路径列表。"""
+    """保存搜索结果表格（信息表格）。返回保存的文件路径列表。"""
     paths = []
     if fmt in ("xlsx", "all"):
         scraper.save_to_xlsx(results, base + ".xlsx", output_dir)
@@ -1932,25 +2146,126 @@ def _save_results_always(scraper, results, base, output_dir, fmt="csv"):
     return paths
 
 
-def _pdf_download_fallback(scraper, results, output_dir):
-    """PDF下载降级：尝试CDP下载PDF → 失败则保留CSV表格。"""
-    print("\n[PDF 下载]")
-    if HAS_CDP and _chrome_debug_ready():
-        print("  尝试 CDP PDF 下载…")
+def _count_valid_pdfs(output_dir):
+    """统计 output_dir/pdfs 下的有效 PDF 数量（非空且文件头为 %PDF）。"""
+    pdf_dir = os.path.join(output_dir, "pdfs")
+    if not os.path.isdir(pdf_dir):
+        return 0
+    count = 0
+    for fname in os.listdir(pdf_dir):
+        if not fname.lower().endswith(".pdf"):
+            continue
+        fpath = os.path.join(pdf_dir, fname)
         try:
-            cdp_download_pdfs(results, output_dir)
-            return
-        except Exception as e:
-            print(f"  CDP PDF 下载失败: {e}")
-    else:
-        print("  尝试 DevTools PDF 下载…")
-        try:
-            scraper.download_pdfs_devtools(results, output_dir)
-            return
-        except Exception as e:
-            print(f"  DevTools PDF 下载失败: {e}")
+            if os.path.getsize(fpath) > 0:
+                with open(fpath, "rb") as f:
+                    if f.read(4) == b"%PDF":
+                        count += 1
+        except Exception:
+            pass
+    return count
 
-    print("  ⚠️  PDF 下载失败，信息表格已保存（见上方路径）")
+
+def _report_pdf_outcome(output_dir):
+    """按磁盘上的实际文件打印 PDF 下载结果，返回有效 PDF 数量。"""
+    n = _count_valid_pdfs(output_dir)
+    pdf_dir = os.path.join(output_dir, "pdfs")
+    if n:
+        print(f"  ✓ PDF 下载完成：{n} 篇，位于 {pdf_dir}")
+    else:
+        print("  ⚠️  未检测到有效 PDF 文件（无法下载 PDF）")
+    return n
+
+
+def _build_outcome_summary(priority, pdf_count, output_dir, saved_paths):
+    """生成结尾总结文本，明确本次成果是「PDF + 信息表格」还是「仅信息表格」。"""
+    lines = []
+    if priority == "table":
+        lines.append("完成！成果类型：仅信息表格（按您的优先级跳过 PDF 下载）")
+    elif priority == "pdf-only":
+        if pdf_count:
+            lines.append(f"完成！成果类型：仅 PDF {pdf_count} 篇（按您的优先级未保存信息表格）")
+        else:
+            lines.append("完成！成果类型：无（PDF 下载失败，且按您的优先级未保存信息表格）")
+    else:
+        if pdf_count:
+            lines.append(f"完成！成果类型：PDF {pdf_count} 篇 + 信息表格")
+        else:
+            lines.append("完成！成果类型：仅信息表格（未下载到 PDF）")
+    lines.append(f"输出目录：{output_dir}")
+    if pdf_count:
+        lines.append(f"PDF 目录：{os.path.join(output_dir, 'pdfs')}")
+    if saved_paths:
+        lines.append("信息表格：" + ", ".join(saved_paths))
+    elif priority != "pdf-only":
+        lines.append("信息表格：未保存")
+    return "\n".join(lines)
+
+
+def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
+    """PDF 下载降级链：优先 PDF，逐级降级，前一级 0 成功才进入下一级。
+
+    顺序：
+      ① download_pdfs_via_chrome  （策略A pdf_url 直连优先 + 策略B CDP 点击）
+      ② download_pdfs             （主方法：CDP 点击 → 捕获 URL → curl_cffi 直连）
+      ③ cdp_download_pdfs         （纯 CDP printToPDF；先确保带登录态的调试 Chrome）
+      ④ download_pdfs_devtools    （websocket-client 拦截响应；内部自动启动调试 Chrome）
+    返回磁盘上有效 PDF 数量（0 表示未下载到任何 PDF，仅保留信息表格）。
+    """
+    print("\n[PDF 下载]")
+
+    # ① Chrome 下载（策略 A 直连优先 + 策略 B CDP 点击）
+    if HAS_PLAYWRIGHT:
+        print("  尝试 ① Chrome 下载（策略A pdf_url 直连优先）…")
+        try:
+            if scraper.download_pdfs_via_chrome(results, output_dir):
+                return _report_pdf_outcome(output_dir)
+        except Exception as e:
+            print(f"  ✗ ① 异常: {e}")
+    else:
+        print("  - 跳过 ①：未安装 playwright")
+
+    # ② 主方法：CDP 点击 View PDF → 捕获 URL → curl_cffi 直连
+    if HAS_PLAYWRIGHT:
+        print("  尝试 ② 主方法 PDF 下载…")
+        try:
+            if scraper.download_pdfs(results, output_dir):
+                return _report_pdf_outcome(output_dir)
+        except Exception as e:
+            print(f"  ✗ ② 异常: {e}")
+
+    # ③ 纯 CDP printToPDF（需 cdp_scraper + 带登录态的调试 Chrome）
+    if HAS_CDP:
+        print("  尝试 ③ CDP PDF 下载…")
+        try:
+            if not _chrome_debug_ready():
+                _ensure_chrome_for_cdp()
+            if _chrome_debug_ready():
+                if cdp_download_pdfs(results, output_dir):
+                    return _report_pdf_outcome(output_dir)
+            else:
+                print("  ✗ ③ 无法启动 Chrome 调试模式")
+        except Exception as e:
+            print(f"  ✗ ③ 异常: {e}")
+    else:
+        print("  - 跳过 ③：cdp_scraper.py 不可用")
+
+    # ④ DevTools websocket 拦截
+    if HAS_WEBSOCKET:
+        print("  尝试 ④ DevTools PDF 下载…")
+        try:
+            if scraper.download_pdfs_devtools(results, output_dir):
+                return _report_pdf_outcome(output_dir)
+        except Exception as e:
+            print(f"  ✗ ④ 异常: {e}")
+    else:
+        print("  - 跳过 ④：未安装 websocket-client")
+
+    if table_saved:
+        print("  ⚠️  所有 PDF 下载方式均失败：本次仅生成信息表格（CSV/XLSX/JSON，见上方路径），未下载到 PDF")
+    else:
+        print("  ⚠️  所有 PDF 下载方式均失败，且按您的优先级未保存信息表格")
+    return 0
 
 
 
@@ -1970,6 +2285,9 @@ def interactive_mode():
     print("  ScienceDirect 论文抓取工具 v2.1")
     print("=" * 60)
 
+    # ── 网络检测：VPN/代理优先 → 询问使用者 → 国内直连 ─────────────
+    _select_network(ask=_ask_network_choice)
+
     # ── Cookie: browser_cookie3 优先 → CDP 降级 ──────────────────
     print("\n【机构账号 Cookie — 优先 TLS 指纹，失败降级 CDP】")
     print("  1. 自动从 Chrome 读取 Cookie（推荐，优先使用 TLS 指纹搜索）")
@@ -1979,6 +2297,7 @@ def interactive_mode():
 
     cookies_file = None
     use_browser_cookies = False
+    use_cdp_cookies = False
     if cookie_choice == "1":
         if HAS_BROWSER_COOKIE3:
             use_browser_cookies = True
@@ -1986,20 +2305,32 @@ def interactive_mode():
             print("    前提：请先在 Chrome 中通过机构账号登录 ScienceDirect")
         else:
             print("  ⚠️  browser_cookie3 未安装，降级到 CDP 方式")
-            print("    需先启动 Chrome 调试模式提取 Cookie")
-            if _ensure_chrome_for_cdp():
-                print("  ✓ Chrome 调试模式已就绪，将通过 CDP 提取 Cookie")
-                use_browser_cookies = False  # CDP模式下不需要browser_cookie3
+            print("    将启动 Chrome 调试模式，从真实 Chrome 中提取含 session 的 Cookie")
+            use_cdp_cookies = True
     elif cookie_choice == "2":
         cookies_file = _input_optional("  Cookie 文件路径（如 cookies.json）")
 
     scraper = ScienceDirectScraper(cookies_file=cookies_file, use_browser_cookies=use_browser_cookies)
 
-    # 如果选用浏览器 Cookie 但加载为空，提示用户检查登录状态
+    # browser_cookie3 不可用（或读取为空）→ 真正通过 CDP 从调试 Chrome 提取 Cookie
+    if use_cdp_cookies or (cookie_choice == "1" and not scraper._cookie_dict):
+        if not use_cdp_cookies:
+            print("  ⚠️  browser_cookie3 未读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+            else:
+                print("  ⚠️  CDP 未能提取到 Cookie")
+            if needs_login:
+                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 中登录机构账号")
+        except Exception as e:
+            print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
+
+    # 如果仍无 Cookie，提示用户检查登录状态
     if cookie_choice == "1" and not scraper._cookie_dict:
         print("  ⚠️  未能读取到有效 Cookie，请确认 Chrome 已登录机构账号")
-        if not _chrome_debug_ready():
-            print("  提示：可运行 python extract_cookies_cdp.py 启动 Chrome 并提取 Cookie")
+        print("  提示：可运行 python extract_cookies_cdp.py 启动 Chrome 并提取 Cookie")
 
     # ── 搜索模式 ──────────────────────────────────────────────────
     print("\n【搜索模式】")
@@ -2091,22 +2422,54 @@ def interactive_mode():
     base = "_".join(parts) + f"_{timestamp}"
     output_dir = os.path.join(custom_base, base)
 
-    # ── 始终保存信息表格（降级保障）─────────────────────────────
-    print(f"\n[保存信息表格] → {output_dir}")
-    _save_results_always(scraper, results, base, output_dir, fmt)
+    # ── 下载优先级：推荐 PDF 优先，但由使用者决定（使用者优先级最高）──
+    print("\n【下载优先级】")
+    print("  我们的推荐优先级：优先下载 PDF；若 PDF 失败/无权限，则保留信息表格（CSV/XLSX/JSON）作为降级。")
+    print("    1. 同意推荐 —— PDF 优先，失败回退信息表格  [默认]")
+    print("    2. 仅生成信息表格（跳过 PDF 下载）")
+    print("    3. 我有自己的优先级（请直接输入说明）")
+    prio_choice = input("  请选择 [1/2/3，默认 1]: ").strip() or "1"
+    priority = "pdf"  # pdf = 推荐(PDF优先+表格兜底) | table = 仅表格 | pdf-only = 仅PDF
+    if prio_choice == "2":
+        priority = "table"
+    elif prio_choice == "3":
+        while True:
+            own = input("  请说明您的优先级（如：仅 CSV / 仅 PDF / 先表格后 PDF）: ").strip()
+            low = own.lower().replace(" ", "")
+            if any(k in low for k in ("仅csv", "只要csv", "只要表格", "只要信息表格", "仅信息表格",
+                                      "不要pdf", "不下载pdf", "csvonly", "tableonly")):
+                priority = "table"
+                break
+            if any(k in low for k in ("仅pdf", "只要pdf", "不要表格", "不要csv", "不保存表格",
+                                      "pdfonly", "onlypdf")):
+                priority = "pdf-only"
+                break
+            if any(k in low for k in ("先表格", "先csv", "表格优先", "csv优先", "先保存表格")):
+                priority = "pdf"
+                break
+            print("  未能识别您的优先级，请重新输入（示例：仅 CSV / 仅 PDF / 先表格后 PDF）")
 
-    # ── PDF 下载（优先尝试，失败则表格已保存）───────────────────
-    print("\n【PDF 下载】")
-    print("  1. 尝试下载 PDF（优先 CDP 方式，绕过 Cloudflare）")
-    print("  2. 跳过（仅保留信息表格）")
-    dl_choice = input("  请选择 [1/2，默认 1]: ").strip() or "1"
-    if dl_choice == "1":
-        _pdf_download_fallback(scraper, results, output_dir)
+    # ── 保存信息表格（按优先级）─────────────────────────────────
+    saved_paths = []
+    if priority != "pdf-only":
+        print(f"\n[保存信息表格] → {output_dir}")
+        saved_paths = _save_results_always(scraper, results, base, output_dir, fmt)
     else:
-        print(f"  已跳过 PDF 下载，信息表格位于：{output_dir}")
+        print("\n[信息表格] 按您的优先级（仅 PDF）：不保存信息表格")
+
+    # ── PDF 下载（按优先级）─────────────────────────────────────
+    pdf_count = 0
+    if priority == "table":
+        print("\n[PDF 下载] 按您的优先级（仅信息表格）：跳过 PDF 下载")
+    else:
+        try:
+            pdf_count = _pdf_download_fallback(scraper, results, output_dir,
+                                               table_saved=(priority != "pdf-only")) or 0
+        except Exception as e:
+            print(f"  ✗ PDF 下载异常: {e}")
 
     print(f"\n{'=' * 60}")
-    print(f"  完成！结果保存在: {output_dir}")
+    print(_build_outcome_summary(priority, pdf_count, output_dir, saved_paths))
     print(f"{'=' * 60}")
 
 
@@ -2129,10 +2492,12 @@ def build_parser():
   python sd_scraper.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --download-pdfs
 
 降级策略:
-  Cookie:  browser_cookie3（优先）→ CDP Chrome 启动（降级）
+  Cookie:  browser_cookie3 读磁盘（优先）→ CDP 真实 Chrome 提取（含 session）
   搜索:   curl_cffi TLS指纹（优先）→ CDP 真实Chrome（被JS Challenge拦截时）
-  PDF:    CDP printToPDF / curl_cffi直连 → 信息表格CSV（失败时自动保留）
-  输出:   当前目录（默认）→ --output 指定路径
+  PDF:    Chrome 下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
+          → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
+  输出:   启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
+  网络:   自动检测 VPN/代理（优先）→ 检测不到时询问使用者 → 国内直连
         """,
     )
     parser.add_argument("--interactive", action="store_true", help="启动交互式向导")
@@ -2160,8 +2525,13 @@ def build_parser():
     parser.add_argument("--cookies",       help="Cookie JSON 文件路径")
     parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default="xlsx")
     parser.add_argument("--download-pdfs", action="store_true",
-                        help="在保存文献列表后，继续下载对应 PDF")
-    parser.add_argument("--output",        help="输出目录（默认当前启动目录）")
+                        help="下载对应 PDF（等价于 --priority pdf）")
+    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default="pdf",
+                        help="下载优先级: pdf=PDF优先(失败回退信息表格，默认) / table=仅信息表格 / pdf-only=仅PDF不保存表格")
+    parser.add_argument("--proxy",         help="VPN/代理地址（如 http://127.0.0.1:7897），优先级高于自动检测")
+    parser.add_argument("--network",       choices=["vpn", "direct"],
+                        help="网络方式: vpn=使用 VPN/代理 / direct=国内直连")
+    parser.add_argument("--output",        help="输出目录（默认: 启动命令时的当前目录；指定后优先级最高）")
     parser.add_argument("--filename",      help="自定义输出文件名（不含扩展名）")
     return parser
 
@@ -2183,15 +2553,31 @@ def main():
         parser.print_help()
         return
 
-    # ── Cookie：browser_cookie3 优先 ─────────────────────────────
+    # ── 网络检测：VPN/代理优先 → 询问使用者 → 国内直连 ─────────
+    _select_network(ask=_ask_network_choice, cli_proxy=args.proxy,
+                    cli_network=args.network)
+
+    # ── Cookie：browser_cookie3 优先 → CDP 降级 ────────────────
     scraper = ScienceDirectScraper(
         cookies_file=args.cookies,
         use_browser_cookies=args.browser_cookies
     )
 
     if not scraper._cookie_dict and args.browser_cookies:
-        print("  ⚠️  未能读取到有效 Cookie，请确认 Chrome 已登录机构账号")
-        print("  提示：可运行 python extract_cookies_cdp.py 启动 Chrome 并提取 Cookie")
+        if HAS_BROWSER_COOKIE3:
+            print("  ⚠️  未能读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
+        else:
+            print("  ⚠️  browser_cookie3 未安装，尝试通过 CDP 从 Chrome 提取…")
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+            else:
+                print("  ⚠️  CDP 未能提取到 Cookie，请确认 Chrome 已登录机构账号")
+            if needs_login:
+                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 登录机构账号")
+        except Exception as e:
+            print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
 
     if args.open_browser_login:
         ok = scraper.open_chrome_for_login(keep_page_open=True)
@@ -2271,17 +2657,30 @@ def main():
         if args.journal: parts.append(args.journal.replace(" ", "_")[:20])
         base = "_".join(parts) + f"_{timestamp}"
 
-    # ── 始终保存信息表格（降级保障）─────────────────────────────
-    _save_results_always(scraper, results, base, output_dir, args.format)
+    # ── 下载优先级：--priority（使用者指定）优先，默认推荐 PDF 优先 ──
+    priority = args.priority
 
-    # ── PDF 下载（优先尝试，失败则表格已保存）───────────────────
-    if args.download_pdfs:
-        _pdf_download_fallback(scraper, results, output_dir)
+    # ── 保存信息表格（按优先级）─────────────────────────────────
+    saved_paths = []
+    if priority != "pdf-only":
+        saved_paths = _save_results_always(scraper, results, base, output_dir, args.format)
     else:
-        print(f"\n[提示] 未指定 --download-pdfs，仅保存信息表格。")
-        print(f"  表格位置: {output_dir}")
+        print("\n[信息表格] 按优先级（仅 PDF）：不保存信息表格")
 
-    print(f"\n完成！结果保存在: {output_dir}")
+    # ── PDF 下载（按优先级）─────────────────────────────────────
+    pdf_count = 0
+    if priority == "table":
+        print("\n[PDF 下载] 按优先级（仅信息表格）：跳过 PDF 下载")
+    else:
+        try:
+            pdf_count = _pdf_download_fallback(scraper, results, output_dir,
+                                               table_saved=(priority != "pdf-only")) or 0
+        except Exception as e:
+            print(f"  ✗ PDF 下载异常: {e}")
+
+    print(f"\n{'=' * 60}")
+    print(_build_outcome_summary(priority, pdf_count, output_dir, saved_paths))
+    print(f"{'=' * 60}")
 
 
 if __name__ == "__main__":
