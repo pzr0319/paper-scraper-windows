@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -56,3 +57,50 @@ class TestDoctor(unittest.TestCase):
         report = doctor.format_report(res)
         self.assertIn("[OK]", report)
         self.assertIn("Python", report)
+
+
+class TestSetupEnv(unittest.TestCase):
+    def test_build_install_commands_full(self):
+        import setup_env
+        fake = {"missing_required": ["curl_cffi"], "missing_optional": ["playwright"]}
+        cmds = setup_env.build_install_commands(fake, include_playwright=True)
+        self.assertEqual(len(cmds), 2)
+        self.assertEqual(cmds[0][0], sys.executable)
+        self.assertEqual(cmds[0][1:4], ["-m", "pip", "install"])
+        self.assertEqual(cmds[0][4], "-r")
+        self.assertTrue(cmds[0][5].endswith("requirements.txt"))
+        self.assertEqual(cmds[1][-1], "playwright")
+
+    def test_build_install_commands_no_playwright(self):
+        import setup_env
+        fake = {"missing_required": ["curl_cffi"], "missing_optional": ["playwright"]}
+        cmds = setup_env.build_install_commands(fake, include_playwright=False)
+        self.assertEqual(len(cmds), 1)
+
+    def test_build_install_commands_nothing_missing(self):
+        import setup_env
+        fake = {"missing_required": [], "missing_optional": []}
+        self.assertEqual(setup_env.build_install_commands(fake), [])
+
+    def test_dry_run_prints_without_installing(self):
+        import setup_env
+        fake = {"ok": False, "missing_required": ["curl_cffi"], "missing_optional": ["playwright"]}
+        buf = io.StringIO()
+        with mock.patch.object(setup_env.doctor, "run_checks", return_value=fake), \
+             mock.patch("setup_env.subprocess.run") as mrun, \
+             contextlib.redirect_stdout(buf):
+            rc = setup_env.main(["--dry-run"])
+        mrun.assert_not_called()
+        self.assertEqual(rc, 0)
+        self.assertIn("-m pip install -r", buf.getvalue())
+
+    def test_confirm_no_skips_install(self):
+        import setup_env
+        fake = {"ok": False, "missing_required": ["curl_cffi"], "missing_optional": []}
+        with mock.patch.object(setup_env.doctor, "run_checks", return_value=fake), \
+             mock.patch("builtins.input", return_value="n"), \
+             mock.patch("setup_env.subprocess.run") as mrun, \
+             contextlib.redirect_stdout(io.StringIO()):
+            rc = setup_env.main([])
+        mrun.assert_not_called()
+        self.assertEqual(rc, 1)
