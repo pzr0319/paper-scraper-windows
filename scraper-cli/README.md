@@ -4,7 +4,7 @@
 
 </div>
 
-# Paper Scraper for Windows
+# Paper Scraper for Windows — scraper-cli (Command-Line Scraper)
 
 > **paper-scraper-windows** — Automated academic paper scrapers for **ScienceDirect** and **INFORMS PubsOnLine**.
 > Search papers by keyword, author, or journal, and batch-download PDFs using your institutional access.
@@ -19,12 +19,20 @@
 
 ---
 
+## About
+
+This repository contains two parallel deliverables of the same project, each in its own top-level directory:
+
+- **`scraper-cli/` (the original upload)** — the command-line paper scraper. Run Python scripts directly to search **ScienceDirect** (Elsevier) and **INFORMS PubsOnLine** by keyword, journal, author, ISSN or advanced query, export metadata tables as CSV / XLSX / JSON, and batch-download PDFs using the institutional account already signed in to your local Chrome. It provides six ScienceDirect search modes, four INFORMS search modes, cookie reading with CDP fallback, adaptive network handling (VPN / proxy / direct), a multi-level PDF-first download fallback chain (keeping the info table if PDFs fail) and an interactive wizard. Best for users comfortable with the command line or for embedding the scripts in their own workflow.
+- **`agent-skill/` (the Agent Skill built later)** — an Agent Skill layer on top of scraper-cli. It lets local, interactive AI tools (such as Claude Code) drive those scripts in natural language: first run `doctor.py` to check dependencies / scripts / Chrome / cookies / network, then ask the user about platform, login status, cookie source, network, search criteria, download priority, table format, output directory and filename in chat, turn the answers into a command, and report whether PDFs or only an info table were obtained. It relies on the scraper-cli core scripts and bundles a self-contained copy installable as `~/.claude/skills/paper-scraper`; **only local AI tools that can execute local commands are supported — Claude web / mobile apps are not supported**.
+- **How they relate**: `scraper-cli` is the core scraping implementation; `agent-skill` is the natural-language AI entry point for the same scraping scripts. The scraping logic is the same — the difference is the interaction (CLI flags vs conversational questions). Use `scraper-cli/` for direct commands or scripting; use [`agent-skill/`](../agent-skill/README.md) to find papers and download PDFs in natural language with a local AI tool like Claude Code.
+
 ## Supported Platforms
 
 | Script | Platform | PDF Download |
 |--------|----------|--------------|
-| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | Chrome download (direct-first) → CDP `printToPDF` → DevTools capture |
-| `informs_scraper.py` / `informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Direct HTTP with session cookie |
+| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | Chrome download (direct-first) → CDP `printToPDF` → DevTools capture |
+| `scripts/informs_scraper.py` / `scripts/informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Direct HTTP with session cookie |
 
 Files ending in `_en.py` are full English-interface versions; the others are Chinese-interface versions. Logic is essentially the same (the English ScienceDirect version has no `download_pdfs` main method, so its fallback chain has one fewer step — see below).
 
@@ -32,9 +40,9 @@ Files ending in `_en.py` are full English-interface versions; the others are Chi
 
 | Script | Purpose |
 |--------|---------|
-| `cdp_scraper.py` | CDP search + PDF download (self-contained, recommended for mainland China users) |
-| `cdp_search.py` | Lightweight CDP search only (no PDF download) |
-| `extract_cookies_cdp.py` | Launch Chrome in debug mode + extract cookies via CDP |
+| `scripts/cdp_scraper.py` | CDP search + PDF download (self-contained, recommended for mainland China users) |
+| `scripts/cdp_search.py` | Lightweight CDP search only (no PDF download) |
+| `scripts/extract_cookies_cdp.py` | Launch Chrome in debug mode + extract cookies via CDP |
 
 ---
 
@@ -115,27 +123,13 @@ For INFORMS scraper, also install:
 pip install beautifulsoup4 lxml
 ```
 
-Full dependency list: [`requirements.txt`](requirements.txt)
+Full dependency list: [`requirements.txt`](requirements.txt). The commands below assume your current directory is `scraper-cli/` (scripts live in `scripts/`); when running from the repository root use `python scraper-cli/scripts/xxx.py` instead.
 
 ---
 
-## Using as a Claude Skill
+## Related directory: agent-skill
 
-The `SKILL.md` at the repository root makes this repo directly usable as an Agent Skill — **only for local, interactive AI tools that can run local commands (e.g. Claude Code)**; **Claude web / mobile apps are not supported** (their sandbox cannot access your local Chrome login state or local files).
-
-Install:
-
-```bash
-git clone https://github.com/pzr0319/paper-scraper-windows ~/.claude/skills/paper-scraper
-```
-
-(On Windows you can also copy the folder to `%USERPROFILE%\.claude\skills\paper-scraper`.)
-
-Example prompts:
-- "Find 10 ScienceDirect papers about machine learning and download the PDFs to my Desktop"
-- "Export INFORMS papers about supply chain to CSV"
-
-On first use the AI runs `doctor.py` to check the environment (and `setup_env.py` after your consent if dependencies are missing), then asks you in chat about login status, network, search criteria, download priority, info-table format, download location and output filename.
+The conversational, natural-language Agent Skill version lives in [`../agent-skill/`](../agent-skill/README.md). It adds environment self-checks, step-by-step questions and outcome reporting on top of these scripts for local AI tools such as Claude Code (**Claude web / mobile apps are not supported**).
 
 ---
 
@@ -145,53 +139,53 @@ On first use the AI runs `doctor.py` to check the environment (and `setup_env.py
 
 ```bash
 # Interactive wizard (recommended for first use: asks about network and download priority)
-python sd_scraper_en.py
+python scripts/sd_scraper_en.py
 
 # Keyword search, save info table (PDF first, info table fallback)
-python sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies
+python scripts/sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies
 
 # Keyword search + download PDFs to a custom directory (--output has highest priority)
-python sd_scraper_en.py -m keyword -q "patient capital" -n 10 --browser-cookies --priority pdf --output "C:/Users/YourName/Desktop"
+python scripts/sd_scraper_en.py -m keyword -q "patient capital" -n 10 --browser-cookies --priority pdf --output "C:/Users/YourName/Desktop"
 
 # Info table only, no PDF download
-python sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
+python scripts/sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
 
 # PDF only, do not save info table
-python sd_scraper_en.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
+python scripts/sd_scraper_en.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
 
 # Browse a journal (most recent first)
-python sd_scraper_en.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
+python scripts/sd_scraper_en.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
 
 # Keyword search within a specific journal
-python sd_scraper_en.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
+python scripts/sd_scraper_en.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
 
 # Search by author / advanced search
-python sd_scraper_en.py -m author -a "Zhang Wei" -n 30 --browser-cookies
-python sd_scraper_en.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
+python scripts/sd_scraper_en.py -m author -a "Zhang Wei" -n 30 --browser-cookies
+python scripts/sd_scraper_en.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
 
 # Specify a VPN/proxy or force domestic direct connection
-python sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
-python sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --network direct
+python scripts/sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
+python scripts/sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --network direct
 ```
 
 ### INFORMS PubsOnLine
 
 ```bash
 # Interactive wizard
-python informs_scraper_en.py
+python scripts/informs_scraper_en.py
 
 # Keyword search
-python informs_scraper_en.py -m keyword -q "supply chain" -n 100 --browser-cookies
+python scripts/informs_scraper_en.py -m keyword -q "supply chain" -n 100 --browser-cookies
 
 # Browse a journal / specific volume-issue TOC
-python informs_scraper_en.py -m journal -j mnsc -n 200 --browser-cookies
-python informs_scraper_en.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
+python scripts/informs_scraper_en.py -m journal -j mnsc -n 200 --browser-cookies
+python scripts/informs_scraper_en.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
 
 # Keyword search + download PDFs
-python informs_scraper_en.py -m keyword -q "inventory" -n 50 --browser-cookies --download-pdf
+python scripts/informs_scraper_en.py -m keyword -q "inventory" -n 50 --browser-cookies --download-pdf
 
 # Best login method: pop up Chrome, log in manually
-python informs_scraper_en.py -m keyword -q "machine learning" -n 50 --chrome-login --download-pdf
+python scripts/informs_scraper_en.py -m keyword -q "machine learning" -n 50 --chrome-login --download-pdf
 ```
 
 #### INFORMS Journal Codes
@@ -348,30 +342,30 @@ English version sd_scraper_en.py:
 
 ```bash
 # If Chrome isn't already logged in, use this first:
-python sd_scraper_en.py --open-browser-login
+python scripts/sd_scraper_en.py --open-browser-login
 # Then run your actual scrape:
-python sd_scraper_en.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
+python scripts/sd_scraper_en.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
 ```
 
 ### Standalone CDP Tools (Recommended for mainland China)
 
-Due to GFW DNS poisoning and Cloudflare JS Challenges, the `curl_cffi` search path is frequently blocked from mainland China. `sd_scraper.py` automatically falls back to CDP search; the standalone CDP tools are also available:
+Due to GFW DNS poisoning and Cloudflare JS Challenges, the `curl_cffi` search path is frequently blocked from mainland China. `scripts/sd_scraper.py` automatically falls back to CDP search; the standalone CDP tools are also available:
 
 ```bash
 # Step 1: Launch Chrome with debug port (auto-detects proxy)
-python extract_cookies_cdp.py
+python scripts/extract_cookies_cdp.py
 
 # Step 2: CDP search + DOM extraction (metadata always saved as CSV, default output = current directory)
-python cdp_scraper.py "enterprise digital transformation" 5
+python scripts/cdp_scraper.py "enterprise digital transformation" 5
 
 # Step 3: Search + PDF download to custom directory
-python cdp_scraper.py "enterprise digital transformation" 5 --download-pdfs -o "C:/Users/YourName/Desktop"
+python scripts/cdp_scraper.py "enterprise digital transformation" 5 --download-pdfs -o "C:/Users/YourName/Desktop"
 
 # Lightweight: search only (no PDF download)
-python cdp_search.py "machine learning" 10
+python scripts/cdp_search.py "machine learning" 10
 ```
 
-`cdp_scraper.py` features:
+`scripts/cdp_scraper.py` features:
 - Bypasses Cloudflare JS Challenge via a real Chrome window
 - `_DOM_EXTRACT_JS` extracts title/author/journal/year/PII/DOI from the DOM
 - PDF captured via `Page.printToPDF` (with landing-page validation to prevent "fake PDFs")
@@ -384,20 +378,20 @@ INFORMS (Atypon platform) does not enforce JS challenges on PDF endpoints — a 
 
 ```bash
 # Option 1: read cookies from Chrome (must be logged in already)
-python informs_scraper_en.py -m keyword -q "inventory" -n 30 --browser-cookies --download-pdf
+python scripts/informs_scraper_en.py -m keyword -q "inventory" -n 30 --browser-cookies --download-pdf
 
 # Option 2: pop up Chrome, log in, then auto-extract cookies (most recommended)
-python informs_scraper_en.py -m keyword -q "inventory" -n 30 --chrome-login --download-pdf
+python scripts/informs_scraper_en.py -m keyword -q "inventory" -n 30 --chrome-login --download-pdf
 
 # Option 3: member credentials (direct login)
-python informs_scraper_en.py -m keyword -q "inventory" -n 30 --member 123456 --password MyPwd --download-pdf
+python scripts/informs_scraper_en.py -m keyword -q "inventory" -n 30 --member 123456 --password MyPwd --download-pdf
 ```
 
 ---
 
 ## Output
 
-**Output defaults to `os.getcwd()` — the directory where you launched Claude / another AI tool / the command.** When `--output` (or `-o` for `cdp_scraper.py` / INFORMS) is provided, **the user-specified directory has the highest priority**; both the info table and PDFs go there (PDFs under its `pdfs/` subdirectory).
+**Output defaults to `os.getcwd()` — the directory where you launched Claude / another AI tool / the command.** When `--output` (or `-o` for `scripts/cdp_scraper.py` / INFORMS) is provided, **the user-specified directory has the highest priority**; both the info table and PDFs go there (PDFs under its `pdfs/` subdirectory).
 
 Interactive mode additionally creates a timestamped subfolder:
 
@@ -425,7 +419,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 
 ## All CLI Options
 
-### ScienceDirect (`sd_scraper_en.py` / `sd_scraper.py`)
+### ScienceDirect (`scripts/sd_scraper_en.py` / `scripts/sd_scraper.py`)
 
 | Option | Description |
 |--------|-------------|
@@ -452,7 +446,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 | `--login-only` | Open Chrome for login only, without running a search |
 | `--interactive` | Launch interactive wizard |
 
-### Standalone CDP (`cdp_scraper.py`)
+### Standalone CDP (`scripts/cdp_scraper.py`)
 
 | Argument | Description |
 |----------|-------------|
@@ -461,7 +455,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 | `--download-pdfs` | Download PDFs after search |
 | `-o`, `--output` | Output directory (default: current directory at launch) |
 
-### INFORMS (`informs_scraper_en.py` / `informs_scraper.py`)
+### INFORMS (`scripts/informs_scraper_en.py` / `scripts/informs_scraper.py`)
 
 | Option | Description |
 |--------|-------------|
@@ -487,7 +481,7 @@ CLI mode writes directly to the `--output` directory (or current directory):
 ## Notes
 
 - **Institutional access required** for full-text PDF download. Open-access papers can be downloaded without login. Both TLS and CDP methods depend on your existing Chrome login session.
-- **In mainland China**, `curl_cffi` search/token fetching is frequently blocked by GFW + Cloudflare; `sd_scraper.py` automatically falls back to CDP search. You can also pass `--proxy` for a local proxy or use `cdp_scraper.py`.
+- **In mainland China**, `curl_cffi` search/token fetching is frequently blocked by GFW + Cloudflare; `scripts/sd_scraper.py` automatically falls back to CDP search. You can also pass `--proxy` for a local proxy or use `scripts/cdp_scraper.py`.
 - **Rate limiting**: the scraper adds random delays between requests (default 2–5 s). Do not reduce these aggressively.
 - **Cross-platform**: Windows, macOS, and Linux are fully supported. The scripts auto-detect the OS and select the correct Chrome path automatically.
 - **Cookie expiry**: session cookies expire (typically days to weeks). Re-login if you encounter 403 errors.

@@ -4,7 +4,7 @@
 
 </div>
 
-# Paper Scraper for Windows
+# Paper Scraper for Windows — scraper-cli（命令行抓取工具）
 
 > **paper-scraper-windows** — 针对 **ScienceDirect** 和 **INFORMS PubsOnLine** 的自动化论文爬虫。
 > 支持按关键词、作者、期刊搜索，并通过机构账号批量下载 PDF。
@@ -19,12 +19,20 @@
 
 ---
 
+## 关于
+
+本仓库包含同一项目的两种平行产物，分别放在两个顶层子目录中：
+
+- **`scraper-cli/`（第一次上传的内容）** —— 命令行论文抓取工具。直接运行 Python 脚本，在 **ScienceDirect**（Elsevier）与 **INFORMS PubsOnLine** 上按关键词、期刊、作者、ISSN 或高级检索查找文献，可导出 CSV / XLSX / JSON 信息表格，并借助本机 Chrome 已登录的机构账号批量下载 PDF。它支持 6 种 ScienceDirect 检索模式、4 种 INFORMS 检索模式、Cookie 自动读取与 CDP 降级、VPN/代理/直连网络自适应、PDF 优先的多级下载降级链（PDF 失败时保留信息表格）以及交互式向导。适合熟悉命令行的使用者，或想把它作为脚本嵌入自己工作流的人。
+- **`agent-skill/`（第二次做成的 Agent Skill）** —— 在 scraper-cli 之上增加的 Agent Skill 层。它让本地、可交互的 AI 工具（如 Claude Code）用自然语言驱动上述脚本：先运行 `doctor.py` 检查依赖 / 脚本 / Chrome / Cookie / 网络，再在对话中逐项询问使用者（平台、登录状态、Cookie 来源、网络环境、搜索条件、下载优先级、表格格式、保存目录、文件名），把回答转成命令执行，最后汇报拿到 PDF 还是仅信息表格。它依赖 scraper-cli 的核心抓取脚本，并自带一份副本，可单独安装到 `~/.claude/skills/paper-scraper`；**仅支持本地可执行命令的 AI 工具，不支持 Claude 网页端 / 手机端**。
+- **两者的关系**：`scraper-cli` 是抓取能力的核心实现，`agent-skill` 是同一套抓取脚本的 AI 自然语言入口；核心抓取逻辑相同，区别在于交互方式（命令行参数 vs 对话式询问）。只想直接敲命令或集成脚本 → 用 `scraper-cli/`；想在 Claude Code 等本地 AI 工具里用自然语言完成找论文与下载 → 用 [`agent-skill/`](../agent-skill/README_zh.md)。
+
 ## 支持平台
 
 | 脚本 | 平台 | PDF 下载方式 |
 |------|------|-------------|
-| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | Chrome 下载（直连优先）→ CDP `printToPDF` → DevTools 拦截 |
-| `informs_scraper.py` / `informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Session Cookie 直连下载 |
+| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | Chrome 下载（直连优先）→ CDP `printToPDF` → DevTools 拦截 |
+| `scripts/informs_scraper.py` / `scripts/informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Session Cookie 直连下载 |
 
 `_en.py` 结尾为英文界面版，其余为中文界面版，逻辑基本相同（ScienceDirect 英文版没有 `download_pdfs` 主方法，降级链少一级，见下文）。
 
@@ -32,9 +40,9 @@
 
 | 脚本 | 用途 |
 |------|------|
-| `cdp_scraper.py` | CDP 搜索 + PDF 下载（独立运行，中国大陆推荐） |
-| `cdp_search.py` | 轻量 CDP 搜索（不下载 PDF） |
-| `extract_cookies_cdp.py` | 启动 Chrome 调试模式 + 通过 CDP 提取 Cookie |
+| `scripts/cdp_scraper.py` | CDP 搜索 + PDF 下载（独立运行，中国大陆推荐） |
+| `scripts/cdp_search.py` | 轻量 CDP 搜索（不下载 PDF） |
+| `scripts/extract_cookies_cdp.py` | 启动 Chrome 调试模式 + 通过 CDP 提取 Cookie |
 
 ---
 
@@ -115,27 +123,13 @@ pip install playwright
 pip install beautifulsoup4 lxml
 ```
 
-完整依赖列表见 [`requirements.txt`](requirements.txt)。
+完整依赖列表见 [`requirements.txt`](requirements.txt)。以下命令均假设当前目录为 `scraper-cli/`（脚本位于 `scripts/` 子目录）；在仓库根目录运行时请改用 `python scraper-cli/scripts/xxx.py`。
 
 ---
 
-## 作为 Claude Skill 使用
+## 相关目录：agent-skill
 
-本仓库根目录的 `SKILL.md` 可直接作为 Agent Skill 使用 —— **仅适用于本地、可交互、能执行本地命令的 AI 工具（如 Claude Code）**；**不支持 Claude 网页端 / 手机端**（云端沙盒无法访问本机 Chrome 登录态与本地文件）。
-
-安装：
-
-```bash
-git clone https://github.com/pzr0319/paper-scraper-windows ~/.claude/skills/paper-scraper
-```
-
-（Windows 也可手动复制文件夹到 `%USERPROFILE%\.claude\skills\paper-scraper`。）
-
-示例对话：
-- "帮我找 10 篇关于 machine learning 的 ScienceDirect 论文，下载 PDF 到桌面"
-- "把 INFORMS 上 supply chain 的论文导出成 CSV"
-
-首次使用 AI 会先运行 `doctor.py` 自检环境（缺依赖时征得同意后运行 `setup_env.py`），再在对话中逐项询问登录状态、网络、搜索条件、下载优先级、信息表格格式、下载位置和输出文件名。
+对话式、自然语言驱动的 Agent Skill 版本位于 [`../agent-skill/`](../agent-skill/README_zh.md)，它在这些脚本之上增加了环境自检、逐项询问与结果汇报流程，适用于 Claude Code 等本地 AI 工具（**不支持** Claude 网页端 / 手机端）。
 
 ---
 
@@ -145,53 +139,53 @@ git clone https://github.com/pzr0319/paper-scraper-windows ~/.claude/skills/pape
 
 ```bash
 # 交互式向导（首次使用推荐：会询问网络环境与下载优先级）
-python sd_scraper.py
+python scripts/sd_scraper.py
 
 # 关键词搜索，保存信息表格（PDF 优先，失败回退信息表格）
-python sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies
+python scripts/sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies
 
 # 关键词搜索 + 下载 PDF 到指定目录（--output 优先级最高）
-python sd_scraper.py -m keyword -q "耐心资本" -n 10 --browser-cookies --priority pdf --output "C:/Users/你的用户名/Desktop"
+python scripts/sd_scraper.py -m keyword -q "耐心资本" -n 10 --browser-cookies --priority pdf --output "C:/Users/你的用户名/Desktop"
 
 # 只要信息表格，不下载 PDF
-python sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
+python scripts/sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
 
 # 只要 PDF，不保存信息表格
-python sd_scraper.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
+python scripts/sd_scraper.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
 
 # 浏览期刊（按时间倒序）
-python sd_scraper.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
+python scripts/sd_scraper.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
 
 # 在指定期刊内按关键词搜索
-python sd_scraper.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
+python scripts/sd_scraper.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
 
 # 按作者搜索 / 高级搜索
-python sd_scraper.py -m author -a "Zhang Wei" -n 30 --browser-cookies
-python sd_scraper.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
+python scripts/sd_scraper.py -m author -a "Zhang Wei" -n 30 --browser-cookies
+python scripts/sd_scraper.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
 
 # 指定 VPN / 代理或强制国内直连
-python sd_scraper.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
-python sd_scraper.py -m keyword -q "machine learning" --browser-cookies --network direct
+python scripts/sd_scraper.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
+python scripts/sd_scraper.py -m keyword -q "machine learning" --browser-cookies --network direct
 ```
 
 ### INFORMS PubsOnLine
 
 ```bash
 # 交互式向导
-python informs_scraper.py
+python scripts/informs_scraper.py
 
 # 关键词搜索
-python informs_scraper.py -m keyword -q "supply chain" -n 100 --browser-cookies
+python scripts/informs_scraper.py -m keyword -q "supply chain" -n 100 --browser-cookies
 
 # 浏览期刊 / 指定卷期目录
-python informs_scraper.py -m journal -j mnsc -n 200 --browser-cookies
-python informs_scraper.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
+python scripts/informs_scraper.py -m journal -j mnsc -n 200 --browser-cookies
+python scripts/informs_scraper.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
 
 # 关键词搜索 + 下载 PDF
-python informs_scraper.py -m keyword -q "inventory" -n 50 --browser-cookies --download-pdf
+python scripts/informs_scraper.py -m keyword -q "inventory" -n 50 --browser-cookies --download-pdf
 
 # 最推荐的登录方式：弹出 Chrome 窗口手动登录
-python informs_scraper.py -m keyword -q "machine learning" -n 50 --chrome-login --download-pdf
+python scripts/informs_scraper.py -m keyword -q "machine learning" -n 50 --chrome-login --download-pdf
 ```
 
 #### INFORMS 期刊代码
@@ -348,30 +342,30 @@ PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
 
 ```bash
 # 若 Chrome 尚未登录，先运行：
-python sd_scraper.py --open-browser-login
+python scripts/sd_scraper.py --open-browser-login
 # 再执行抓取：
-python sd_scraper.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
+python scripts/sd_scraper.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
 ```
 
 ### 独立 CDP 工具（中国大陆推荐）
 
-由于 GFW DNS 污染和 Cloudflare JS Challenge，`curl_cffi` 搜索路径在中国大陆经常被拦截。`sd_scraper.py` 会自动降级到 CDP 搜索；也可以直接使用独立 CDP 工具：
+由于 GFW DNS 污染和 Cloudflare JS Challenge，`curl_cffi` 搜索路径在中国大陆经常被拦截。`scripts/sd_scraper.py` 会自动降级到 CDP 搜索；也可以直接使用独立 CDP 工具：
 
 ```bash
 # 步骤 1：启动 Chrome 调试模式（自动检测代理）
-python extract_cookies_cdp.py
+python scripts/extract_cookies_cdp.py
 
 # 步骤 2：CDP 搜索 + DOM 提取（元数据始终保存为 CSV，默认输出到当前目录）
-python cdp_scraper.py "enterprise digital transformation" 5
+python scripts/cdp_scraper.py "enterprise digital transformation" 5
 
 # 步骤 3：搜索 + PDF 下载到指定目录
-python cdp_scraper.py "enterprise digital transformation" 5 --download-pdfs -o "C:/Users/你的用户名/Desktop"
+python scripts/cdp_scraper.py "enterprise digital transformation" 5 --download-pdfs -o "C:/Users/你的用户名/Desktop"
 
 # 轻量搜索（不下载 PDF）
-python cdp_search.py "machine learning" 10
+python scripts/cdp_search.py "machine learning" 10
 ```
 
-`cdp_scraper.py` 特性：
+`scripts/cdp_scraper.py` 特性：
 - 通过真实 Chrome 窗口绕过 Cloudflare JS Challenge
 - `_DOM_EXTRACT_JS` 从 DOM 提取标题/作者/期刊/年份/PII/DOI
 - PDF 通过 `Page.printToPDF` 捕获（带落地页校验，防"假 PDF"）
@@ -384,20 +378,20 @@ INFORMS（Atypon 平台）的 PDF 端点没有 JS 验证，有效的 Session Coo
 
 ```bash
 # 方式一：从 Chrome 读取 Cookie（需提前在 Chrome 中登录）
-python informs_scraper.py -m keyword -q "inventory" -n 30 --browser-cookies --download-pdf
+python scripts/informs_scraper.py -m keyword -q "inventory" -n 30 --browser-cookies --download-pdf
 
 # 方式二：弹出 Chrome 窗口手动登录，自动提取 Cookie（最推荐）
-python informs_scraper.py -m keyword -q "inventory" -n 30 --chrome-login --download-pdf
+python scripts/informs_scraper.py -m keyword -q "inventory" -n 30 --chrome-login --download-pdf
 
 # 方式三：会员账号直接登录
-python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --password MyPwd --download-pdf
+python scripts/informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --password MyPwd --download-pdf
 ```
 
 ---
 
 ## 输出目录结构
 
-**默认输出到 `os.getcwd()`——即你启动 Claude / 其他 AI 工具 / 命令时所在的目录。** 使用 `--output`（或 `cdp_scraper.py` / INFORMS 的 `-o`）指定目录时，**使用者指定优先级最高**，CSV 表格与 PDF 都落在该目录下（PDF 在其 `pdfs/` 子目录）。
+**默认输出到 `os.getcwd()`——即你启动 Claude / 其他 AI 工具 / 命令时所在的目录。** 使用 `--output`（或 `scripts/cdp_scraper.py` / INFORMS 的 `-o`）指定目录时，**使用者指定优先级最高**，CSV 表格与 PDF 都落在该目录下（PDF 在其 `pdfs/` 子目录）。
 
 交互模式会在输出目录下再建带时间戳的子目录：
 
@@ -425,7 +419,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 
 ## 完整命令行参数
 
-### ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）
+### ScienceDirect（`scripts/sd_scraper.py` / `scripts/sd_scraper_en.py`）
 
 | 参数 | 说明 |
 |------|------|
@@ -452,7 +446,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 | `--login-only` | 只打开 Chrome 等待登录，不执行搜索 |
 | `--interactive` | 启动交互式向导 |
 
-### 独立 CDP 工具（`cdp_scraper.py`）
+### 独立 CDP 工具（`scripts/cdp_scraper.py`）
 
 | 参数 | 说明 |
 |------|------|
@@ -461,7 +455,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 | `--download-pdfs` | 搜索后下载 PDF |
 | `-o`, `--output` | 输出目录（默认：启动命令时的当前目录） |
 
-### INFORMS（`informs_scraper.py` / `informs_scraper_en.py`）
+### INFORMS（`scripts/informs_scraper.py` / `scripts/informs_scraper_en.py`）
 
 | 参数 | 说明 |
 |------|------|
@@ -487,7 +481,7 @@ CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
 ## 注意事项
 
 - **需要机构订阅权限**才能下载完整 PDF。开放获取文章无需登录。TLS 和 CDP 两种方法都依赖你现有的 Chrome 登录状态。
-- **在中国大陆**，`curl_cffi` 搜索/token 获取常被 GFW + Cloudflare 拦截；`sd_scraper.py` 会自动降级到 CDP 搜索，也可用 `--proxy` 指定本地代理或使用 `cdp_scraper.py`。
+- **在中国大陆**，`curl_cffi` 搜索/token 获取常被 GFW + Cloudflare 拦截；`scripts/sd_scraper.py` 会自动降级到 CDP 搜索，也可用 `--proxy` 指定本地代理或使用 `scripts/cdp_scraper.py`。
 - **请求限速**：脚本在每次请求之间加入随机延迟（默认 2–5 秒），请勿降低此数值。
 - **跨平台支持**：Windows / macOS / Linux 均已适配，脚本自动检测操作系统选择正确的 Chrome 路径。
 - **Cookie 有时效性**：Session Cookie 通常几天到几周后过期。遇到 403 错误时重新登录即可。

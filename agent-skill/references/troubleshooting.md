@@ -14,7 +14,7 @@
 ### 先做自检
 
 ```bash
-python "<skill_dir>/doctor.py"
+python "<skill_dir>/scripts/doctor.py"
 ```
 
 可选参数：
@@ -25,7 +25,7 @@ python "<skill_dir>/doctor.py"
 | `--skip-network` | 跳过网络（VPN / 代理）检测 |
 | `--skip-cookies` | 跳过 Chrome Cookie 计数 |
 
-退出码：`0` = 必需项全部通过（结尾 `结论：环境可用`）；`1` = 缺少必需项（结尾 `结论：缺少必需项，请先运行 python setup_env.py`）。
+退出码：`0` = 必需项全部通过（结尾 `结论：环境可用`）；`1` = 缺少必需项（结尾 `结论：缺少必需项，请先运行 python scripts/setup_env.py`）。
 
 报告标记含义：
 
@@ -39,10 +39,10 @@ python "<skill_dir>/doctor.py"
 先向使用者说明缺了什么并征得同意，再运行：
 
 ```bash
-python "<skill_dir>/setup_env.py"          # 交互确认后安装
-python "<skill_dir>/setup_env.py" --yes    # 非交互环境（AI 工具）加 --yes
-python "<skill_dir>/setup_env.py" --dry-run        # 只打印将要执行的命令
-python "<skill_dir>/setup_env.py" --no-playwright  # 不安装 Playwright
+python "<skill_dir>/scripts/setup_env.py"          # 交互确认后安装
+python "<skill_dir>/scripts/setup_env.py" --yes    # 非交互环境（AI 工具）加 --yes
+python "<skill_dir>/scripts/setup_env.py" --dry-run        # 只打印将要执行的命令
+python "<skill_dir>/scripts/setup_env.py" --no-playwright  # 不安装 Playwright
 ```
 
 安装后重新运行 `doctor.py`。若仍需手工安装：
@@ -103,11 +103,11 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 5. 回到终端 / 对话重试。重新登录可用以下方式：
    - **推荐（登录 + 抓取一次完成）**：把 `--open-browser-login` 附在完整抓取命令上。脚本弹出 Chrome，登录完成后通过 CDP 提取 Cookie 并继续抓取：
      ```bash
-     python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --open-browser-login --priority pdf --output "D:/papers"
+     python "<skill_dir>/scripts/sd_scraper.py" -m keyword -q "machine learning" -n 10 --open-browser-login --priority pdf --output "D:/papers"
      ```
    - **仅登录、不抓取**：必须使用 `--login-only`（它会自动启用 `--open-browser-login`）：
      ```bash
-     python "<skill_dir>/sd_scraper.py" --login-only
+     python "<skill_dir>/scripts/sd_scraper.py" --login-only
      ```
    - **不要单独运行 `--open-browser-login` 且不带 `-m`**：在非交互环境（AI 工具）中，脚本只会打印帮助并退出，不会打开 Chrome。
    - 登录流程需要 Playwright（`pip install playwright`）；未安装会报 `[错误] 需要 playwright：pip install playwright`。
@@ -120,7 +120,7 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 3. 确认页面显示机构访问权限或已登录状态。
 4. 推荐让脚本弹出 Chrome 窗口完成登录并提取完整 session cookie：
    ```bash
-   python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --chrome-login --download-pdf
+   python "<skill_dir>/scripts/informs_scraper.py" -m keyword -q "supply chain" -n 10 --chrome-login --download-pdf
    ```
    - `--chrome-login` **必须与搜索参数一起使用**（如 `-m keyword -q "..."`，或 `-m journal -j mnsc`）；单独传 `--chrome-login` 会在登录流程结束后因缺少 `-q` 报错退出。
    - `--chrome-login` 比 `--browser-cookies` 多提取 session cookie，遇到 403 时优先用它。
@@ -165,8 +165,8 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 5. **手动 Cookie JSON 文件**：
    - ScienceDirect：`--cookies "<path>"`
    - INFORMS：`--cookies-file "<path>"`
-   - 导出方法见仓库的 `如何导出机构Cookie.md`；文件只用一次，不要提交到 git。
-6. **先检查再重试**：`python "<skill_dir>/doctor.py" --skip-network`，确认 Cookie 计数大于 0 再抓取。
+   - 导出方法见仓库的 `docs/如何导出机构Cookie.md`；文件只用一次，不要提交到 git。
+6. **先检查再重试**：`python "<skill_dir>/scripts/doctor.py" --skip-network`，确认 Cookie 计数大于 0 再抓取。
 7. **游客模式（两个平台不同）**：
    - **INFORMS**：不传 `--browser-cookies` / `--chrome-login` / `--cookies-file` 即为游客，只能获取元数据，通常无法下载 PDF。
    - **ScienceDirect**：**不能靠不传参数实现游客**。非交互环境（AI 工具）下不传 Cookie 参数时，脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空还会通过 CDP 提取——等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件后按游客运行）或内容为 `{}` 的空 JSON 文件；此时通常只能获取元数据，无法下载 PDF。**游客必须同时指定 `--priority table`**：`--priority pdf` / `pdf-only` 会启动调试 Chrome 并可能进入登录等待（见第 3 节），在非交互环境最长阻塞 600 秒/策略。另外，CDP 搜索降级与策略 ③/④ 使用的调试 Chrome 会复制默认 Chrome Profile（`_prepare_debug_profile`），可能沿用已有机构登录；**严格游客需确认本机 Chrome 未登录机构账号**。
@@ -214,8 +214,8 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 2. 换用 VPN / 代理（ScienceDirect：`--proxy http://127.0.0.1:7897` 或系统代理 / VPN TUN；INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 或使用 VPN TUN，见第 7 节），或切换节点后重试。
 3. 单独使用独立 CDP 工具（中国大陆网络更稳）：
    ```bash
-   python "<skill_dir>/extract_cookies_cdp.py"
-   python "<skill_dir>/cdp_scraper.py" "machine learning" 10 --download-pdfs -o "D:/papers"
+   python "<skill_dir>/scripts/extract_cookies_cdp.py"
+   python "<skill_dir>/scripts/cdp_scraper.py" "machine learning" 10 --download-pdfs -o "D:/papers"
    ```
 4. 不要并发请求或调低延迟；脚本默认 2–5 秒随机延迟，请保持。
 5. 若页面要求人机验证，请使用者在真实 Chrome 中手动完成验证后再继续。
@@ -242,21 +242,21 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
 - `--network vpn` 在有检测到的代理时用检测到的代理；否则按 VPN TUN 路由处理（不额外注入代理参数）。
 - `--network direct` 明确不使用代理，适合校园网 / 机构 VPN 已全局接管的情况。
 - 代理地址要包含 `http://`（不写时脚本会自动补 `http://`）；端口以使用者本地代理软件设置为准，不要猜测。
-- 使用前先用 `python "<skill_dir>/doctor.py"` 查看 `[INFO] 网络：...` 是否识别正确。
+- 使用前先用 `python "<skill_dir>/scripts/doctor.py"` 查看 `[INFO] 网络：...` 是否识别正确。
 - 若代理软件需要认证，请使用者在本机自行传入含认证信息的地址，不要把带密码的地址粘贴到对话、文档或公开日志中。
 - **INFORMS 脚本没有 `--proxy` / `--network` 参数**：其 `curl_cffi` Session 未显式设置代理，只会读取代理环境变量（`HTTPS_PROXY` / `HTTP_PROXY`）或走 VPN TUN；**不会读取 Windows / macOS 系统代理**——`doctor.py` 检测到的「Windows 系统代理」/「macOS 系统代理」不会自动作用于 INFORMS，除非把同一地址导出为环境变量。需要代理时，在运行命令的**同一个终端**里设置环境变量：
 
   Git Bash：
   ```bash
-  HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897 python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897 python "<skill_dir>/scripts/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
   ```
   PowerShell：
   ```powershell
-  $env:HTTPS_PROXY="http://127.0.0.1:7897"; $env:HTTP_PROXY="http://127.0.0.1:7897"; python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  $env:HTTPS_PROXY="http://127.0.0.1:7897"; $env:HTTP_PROXY="http://127.0.0.1:7897"; python "<skill_dir>/scripts/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
   ```
   cmd：
   ```cmd
-  set "HTTPS_PROXY=http://127.0.0.1:7897" && set "HTTP_PROXY=http://127.0.0.1:7897" && python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  set "HTTPS_PROXY=http://127.0.0.1:7897" && set "HTTP_PROXY=http://127.0.0.1:7897" && python "<skill_dir>/scripts/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
   ```
 
   代理地址与端口以使用者本机代理软件为准，不要猜测；若使用 VPN TUN 模式则无需设置环境变量。
@@ -344,7 +344,7 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
 
 | 现象 / 错误信息 | 可能原因 | 处理 |
 |---|---|---|
-| `FileNotFoundError: ... sd_scraper.py` | `<skill_dir>` 写错或未加引号 / 用错 Python 路径 | 确认 SKILL.md 所在目录，命令写成 `python "<skill_dir>/sd_scraper.py"` |
+| `FileNotFoundError: ... sd_scraper.py` | `<skill_dir>` 写错或未加引号 / 用错 Python 路径 | 确认 SKILL.md 所在目录，命令写成 `python "<skill_dir>/scripts/sd_scraper.py"` |
 | `ModuleNotFoundError: No module named 'curl_cffi'` | 必需依赖未安装 | 征得同意后运行 `setup_env.py` |
 | `No module named 'browser_cookie3'` | 必需依赖未安装 | 运行 `setup_env.py`；或 `pip install browser-cookie3` |
 | `[MISSING] 未找到 Chrome` | 未安装 Chrome 或路径不在默认位置 | 按第 2 节安装到默认系统路径；`CHROME_BIN` 只对 `doctor.py` 与 SD 的 CDP 搜索/策略 ③ 有效，不修复登录/主流程启动 |

@@ -1,10 +1,10 @@
 """Paper Scraper 环境安装引导工具。
 
-用法：
-    python setup_env.py
-    python setup_env.py --dry-run
-    python setup_env.py --yes
-    python setup_env.py --no-playwright
+用法（在 Skill 根目录下）：
+    python scripts/setup_env.py
+    python scripts/setup_env.py --dry-run
+    python scripts/setup_env.py --yes
+    python scripts/setup_env.py --no-playwright
 
 只安装缺少的 Python 依赖（通过当前 Python 的 pip），不安装 Chrome、不修改 Cookie。
 """
@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-REQ_PATH = os.path.join(BASE_DIR, "requirements.txt")
+REQ_PATH = os.path.join(os.path.dirname(BASE_DIR), "requirements.txt")
 
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)

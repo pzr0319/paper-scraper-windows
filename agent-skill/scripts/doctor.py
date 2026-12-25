@@ -1,9 +1,9 @@
 """Paper Scraper 环境自检工具。
 
 用法：
-    python doctor.py
-    python doctor.py --json
-    python doctor.py --skip-network --skip-cookies
+    python scripts/doctor.py
+    python scripts/doctor.py --json
+    python scripts/doctor.py --skip-network --skip-cookies
 
 本脚本只做只读检查：不安装依赖、不启动 Chrome、不输出任何 Cookie 值。
 仅使用 Python 标准库（cdp_scraper 与 browser_cookie3 在对应检查内延迟导入）。
@@ -259,7 +259,7 @@ def format_report(result):
     if result.get("ok"):
         lines.append("结论：环境可用")
     else:
-        lines.append("结论：缺少必需项，请先运行 python setup_env.py")
+        lines.append("结论：缺少必需项，请先运行 python scripts/setup_env.py")
 
     return "\n".join(lines)
 

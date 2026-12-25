@@ -11,12 +11,16 @@ from pathlib import Path
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 
 class TestDoctor(unittest.TestCase):
     def test_run_checks_structure(self):
         import doctor
-        res = doctor.run_checks(base_dir=str(REPO_ROOT), check_network=False, check_cookies=False)
+        res = doctor.run_checks(base_dir=str(SCRIPTS_DIR), check_network=False, check_cookies=False)
         self.assertIsInstance(res["ok"], bool)
         self.assertIn("python", res)
         self.assertIn("modules", res)
@@ -45,7 +49,7 @@ class TestDoctor(unittest.TestCase):
     def test_doctor_json_output(self):
         env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "doctor.py"),
+            [sys.executable, str(SCRIPTS_DIR / "doctor.py"),
              "--json", "--skip-network", "--skip-cookies"],
             capture_output=True, text=True, encoding="utf-8", env=env, timeout=60)
         data = json.loads(proc.stdout)
@@ -58,7 +62,7 @@ class TestDoctor(unittest.TestCase):
             if k.upper() not in ("PYTHONIOENCODING", "PYTHONUTF8")
         }
         proc = subprocess.run(
-            [sys.executable, str(REPO_ROOT / "doctor.py"),
+            [sys.executable, str(SCRIPTS_DIR / "doctor.py"),
              "--json", "--skip-network", "--skip-cookies"],
             capture_output=True, env=env, timeout=60)
         text = proc.stdout.decode("utf-8")  # 严格 UTF-8 解码，GBK 字节会失败
@@ -86,7 +90,7 @@ class TestDoctor(unittest.TestCase):
 
     def test_format_report_contains_markers(self):
         import doctor
-        res = doctor.run_checks(base_dir=str(REPO_ROOT), check_network=False, check_cookies=False)
+        res = doctor.run_checks(base_dir=str(SCRIPTS_DIR), check_network=False, check_cookies=False)
         report = doctor.format_report(res)
         self.assertIn("[OK]", report)
         self.assertIn("Python", report)

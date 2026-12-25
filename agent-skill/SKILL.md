@@ -23,25 +23,25 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 
 ## 路径约定
 
-- `<skill_dir>` = 本 `SKILL.md` 所在目录（内含 `sd_scraper.py`、`informs_scraper.py`、`doctor.py`、`setup_env.py` 等）。
-- 所有命令统一写成 `python "<skill_dir>/xxx.py"`。**路径必须用双引号包裹**，以兼容 Windows 含空格 / 中文的路径。
+- `<skill_dir>` = 本 `SKILL.md` 所在目录（抓取脚本与 `doctor.py` / `setup_env.py` 位于其下的 `scripts/` 子目录，另有 `references/`、`docs/`、`tests/`）。
+- 所有命令统一写成 `python "<skill_dir>/scripts/xxx.py"`。**路径必须用双引号包裹**，以兼容 Windows 含空格 / 中文的路径。
 - 命令中的中文参数、文件路径同样要用双引号包裹。
 
 ## 步骤 0：环境自检（首次使用先做）
 
 1. 运行环境自检：
    ```bash
-   python "<skill_dir>/doctor.py"
+   python "<skill_dir>/scripts/doctor.py"
    ```
    - 退出码为 0 且结尾显示 `结论：环境可用` → 进入步骤 1。
    - 需要结构化结果可加 `--json`；只排查依赖 / 脚本时可加 `--skip-network --skip-cookies`。
 2. 若出现 `[MISSING] 依赖 ...（必需：...）`：
    - 先向使用者**说明缺少哪些必需依赖**，征得同意后再安装（非交互环境加 `--yes`）：
      ```bash
-     python "<skill_dir>/setup_env.py" --yes
+     python "<skill_dir>/scripts/setup_env.py" --yes
      ```
    - 安装完成后重新运行 `doctor.py` 确认。**未经使用者同意不得自动安装。**
-3. **同时检查 `[WARN] 可选依赖 ... 未安装`**：`doctor.py` 仍会显示「环境可用」，但下列流程会失败或降级。若使用者要用到对应功能，**先说明缺少哪个可选依赖及后果**，征得同意后再运行 `python "<skill_dir>/setup_env.py" --yes`（可加 `--no-playwright` 只装其余依赖）：
+3. **同时检查 `[WARN] 可选依赖 ... 未安装`**：`doctor.py` 仍会显示「环境可用」，但下列流程会失败或降级。若使用者要用到对应功能，**先说明缺少哪个可选依赖及后果**，征得同意后再运行 `python "<skill_dir>/scripts/setup_env.py" --yes`（可加 `--no-playwright` 只装其余依赖）：
    - `bs4` 或 `lxml` 缺失 + 平台为 INFORMS：`bs4` 缺失会导致解析为空 / 无结果；`lxml` 缺失会报 `FeatureNotFound` 崩溃。**INFORMS 基本必须补齐两者**。
    - `playwright` 缺失 + ScienceDirect 需要登录（`--open-browser-login` / `--login-only`；INFORMS `--chrome-login` 不使用 Playwright）或选择 PDF 优先（`--priority pdf` / `pdf-only`）：登录流程直接报错退出，PDF 策略 ①/② 被跳过。
    - `websocket` 缺失：`cdp_scraper` 无法导入，CDP 搜索降级、策略 ③ CDP PDF、策略 ④ DevTools PDF 与 `doctor.py` 网络检测均不可用。
@@ -113,22 +113,22 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 
 ```bash
 # 关键词 + 下载 PDF + 指定代理、目录与文件名
-python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --browser-cookies --priority pdf --format xlsx --output "D:/papers" --filename "ml_papers" --proxy http://127.0.0.1:7897
+python "<skill_dir>/scripts/sd_scraper.py" -m keyword -q "machine learning" -n 10 --browser-cookies --priority pdf --format xlsx --output "D:/papers" --filename "ml_papers" --proxy http://127.0.0.1:7897
 
 # 期刊浏览（按时间倒序）
-python "<skill_dir>/sd_scraper.py" -m journal -j "Energy" -n 50 --sort date --browser-cookies --priority pdf --output "D:/papers" --network direct
+python "<skill_dir>/scripts/sd_scraper.py" -m journal -j "Energy" -n 50 --sort date --browser-cookies --priority pdf --output "D:/papers" --network direct
 
 # 作者搜索（仅信息表格）
-python "<skill_dir>/sd_scraper.py" -m author -a "Zhang Wei" -n 30 --browser-cookies --priority table --format xlsx --output "D:/papers"
+python "<skill_dir>/scripts/sd_scraper.py" -m author -a "Zhang Wei" -n 30 --browser-cookies --priority table --format xlsx --output "D:/papers"
 
 # 高级搜索（关键词 + 年份 + 综述）
-python "<skill_dir>/sd_scraper.py" -m advanced -q "deep learning" --date 2021-2024 --type REV -n 20 --browser-cookies --priority pdf --output "D:/papers" --filename "dl_review"
+python "<skill_dir>/scripts/sd_scraper.py" -m advanced -q "deep learning" --date 2021-2024 --type REV -n 20 --browser-cookies --priority pdf --output "D:/papers" --filename "dl_review"
 
 # 需要先登录机构账号时（推荐：把 --open-browser-login 附在完整抓取命令上，登录后自动提取 Cookie 并继续抓取）
-python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --open-browser-login --priority pdf --output "D:/papers"
+python "<skill_dir>/scripts/sd_scraper.py" -m keyword -q "machine learning" -n 10 --open-browser-login --priority pdf --output "D:/papers"
 
 # 仅登录、不抓取：必须用 --login-only（它会自动启用 --open-browser-login）
-python "<skill_dir>/sd_scraper.py" --login-only
+python "<skill_dir>/scripts/sd_scraper.py" --login-only
 ```
 
 **ScienceDirect 登录说明**：
@@ -173,8 +173,8 @@ INFORMS 注意事项：
 - `--chrome-login` 由脚本自行启动 Chrome（不使用 Playwright），同样受 `references/troubleshooting.md` 第 2 节所述默认 Chrome 路径限制。
 - 示例：
   ```bash
-  python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf --format csv -o "D:/papers"
-  python "<skill_dir>/informs_scraper.py" -m journal -j mnsc -n 50 --chrome-login --download-pdf --format xlsx -o "D:/papers"
+  python "<skill_dir>/scripts/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf --format csv -o "D:/papers"
+  python "<skill_dir>/scripts/informs_scraper.py" -m journal -j mnsc -n 50 --chrome-login --download-pdf --format xlsx -o "D:/papers"
   ```
 
 ## 步骤 3：汇报结果
@@ -213,7 +213,7 @@ INFORMS **没有** `完成！成果类型：` / `Done! Outcome:` 总结行，也
 
 **使用者**：帮我在 ScienceDirect 找 10 篇关于 machine learning 的论文，下载 PDF 到 D:/papers。
 
-**AI**：先运行环境自检 `python "<skill_dir>/doctor.py"`，显示环境可用。然后询问：
+**AI**：先运行环境自检 `python "<skill_dir>/scripts/doctor.py"`，显示环境可用。然后询问：
 1. 平台是 ScienceDirect 吗？（也支持 INFORMS PubsOnLine）
 2. 本机 Chrome 是否已登录机构账号？Cookie 用哪种来源（自动读 Chrome 磁盘 / JSON 文件 / 先打开 Chrome 登录 / 游客）？
 3. 网络方式：有本地代理地址吗（如 `http://127.0.0.1:7897`）、VPN TUN，还是国内直连？
@@ -227,7 +227,7 @@ INFORMS **没有** `完成！成果类型：` / `Done! Outcome:` 总结行，也
 
 **AI**：执行
 ```bash
-python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --browser-cookies --priority pdf --format xlsx --output "D:/papers" --filename "ml_10" --proxy http://127.0.0.1:7897
+python "<skill_dir>/scripts/sd_scraper.py" -m keyword -q "machine learning" -n 10 --browser-cookies --priority pdf --format xlsx --output "D:/papers" --filename "ml_10" --proxy http://127.0.0.1:7897
 ```
 脚本结尾显示 `完成！成果类型：PDF 8 篇 + 信息表格`，PDF 目录为 `D:/papers/pdfs`，信息表格为 `D:/papers/ml_10.xlsx`。用 `ls "D:/papers"` 确认文件存在后汇报：
 
