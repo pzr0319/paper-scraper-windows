@@ -41,8 +41,13 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
      python "<skill_dir>/setup_env.py" --yes
      ```
    - 安装完成后重新运行 `doctor.py` 确认。**未经使用者同意不得自动安装。**
-3. 若报告 `[MISSING] 未找到 Chrome`：按 `references/troubleshooting.md` 第 2 节安装 Chrome 到默认系统路径（`CHROME_BIN` 不能修复主流程的 Chrome 启动）。
-4. 若 `[INFO] Chrome Cookie` 数量为 0：按 `references/troubleshooting.md` 引导使用者登录机构账号（ScienceDirect：把 `--open-browser-login` 附在完整抓取命令上，或运行 `--login-only`；INFORMS：`--chrome-login` 必须配合 `-m`/`-q` 等搜索参数）或改用其他 Cookie 来源。
+3. **同时检查 `[WARN] 可选依赖 ... 未安装`**：`doctor.py` 仍会显示「环境可用」，但下列流程会失败或降级。若使用者要用到对应功能，**先说明缺少哪个可选依赖及后果**，征得同意后再运行 `python "<skill_dir>/setup_env.py" --yes`（可加 `--no-playwright` 只装其余依赖）：
+   - `bs4` 或 `lxml` 缺失 + 平台为 INFORMS：`bs4` 缺失会导致解析为空 / 无结果；`lxml` 缺失会报 `FeatureNotFound` 崩溃。**INFORMS 基本必须补齐两者**。
+   - `playwright` 缺失 + ScienceDirect 需要登录（`--open-browser-login` / `--login-only`；INFORMS `--chrome-login` 不使用 Playwright）或选择 PDF 优先（`--priority pdf` / `pdf-only`）：登录流程直接报错退出，PDF 策略 ①/② 被跳过。
+   - `websocket` 缺失：`cdp_scraper` 无法导入，CDP 搜索降级、策略 ③ CDP PDF、策略 ④ DevTools PDF 与 `doctor.py` 网络检测均不可用。
+   - `openpyxl` 缺失 + 需要 `xlsx` 输出：会回退为 CSV，提前告知使用者。
+4. 若报告 `[MISSING] 未找到 Chrome`：按 `references/troubleshooting.md` 第 2 节安装 Chrome 到默认系统路径（`CHROME_BIN` 不能修复主流程的 Chrome 启动）。
+5. 若 `[INFO] Chrome Cookie` 数量为 0：按 `references/troubleshooting.md` 引导使用者登录机构账号（ScienceDirect：把 `--open-browser-login` 附在完整抓取命令上，或运行 `--login-only`；INFORMS：`--chrome-login` 必须配合 `-m`/`-q` 等搜索参数）或改用其他 Cookie 来源。
 
 ## 步骤 1：在对话中询问使用者（必须）
 
@@ -53,7 +58,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 1 | 平台 | ScienceDirect 或 INFORMS PubsOnLine | 决定使用哪组脚本与参数 |
 | 2 | 登录状态 | — | 是否已在**本机 Chrome** 登录机构账号；未登录先引导登录 |
 | 3 | Cookie 来源 | ScienceDirect：browser_cookie3 读 Chrome 磁盘；INFORMS：`--chrome-login` | 已登录自动读取；失败可 CDP 提取（需要 Playwright）、Cookie JSON 文件或先登录 Chrome。若使用者选择「游客」：INFORMS 不传 Cookie 参数；ScienceDirect 不能靠省略参数，见步骤 2 说明 |
-| 4 | 网络环境 | 自动检测到的 VPN / 代理 | 询问是否有本地代理地址（如 `http://127.0.0.1:7897`）、VPN TUN 模式，还是国内直连 |
+| 4 | 网络环境 | 自动检测到的 VPN / 代理 | 询问是否有本地代理地址（如 `http://127.0.0.1:7897`）、VPN TUN 模式，还是国内直连；INFORMS 只认代理环境变量（`HTTPS_PROXY`/`HTTP_PROXY`）或 VPN TUN，不读系统代理 |
 | 5 | 搜索条件 | — | 搜索模式（关键词 / 期刊 / 作者 / ISSN 等）、关键词、数量 `-n`（SD 默认 50，INFORMS 默认 100）、排序、年份范围、文章类型、是否仅开放获取 |
 | 6 | 下载优先级 | PDF 优先，失败回退信息表格 | 可选仅信息表格或仅 PDF；ScienceDirect 用 `--priority`，INFORMS 用是否加 `--download-pdf` |
 | 7 | 信息表格格式 | `xlsx`（INFORMS 默认 `csv`） | ScienceDirect：`xlsx` / `csv` / `json` / `all`；INFORMS：`csv` / `json` / `xlsx` |
@@ -73,7 +78,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | Cookie：Chrome 磁盘读取 | `--browser-cookies` |
 | Cookie：Cookie JSON 文件 | `--cookies "<path>"` |
 | Cookie：先打开 Chrome 登录 | `--open-browser-login`（附在完整抓取命令上，登录后自动提取 Cookie 并继续）；仅登录不抓取用 `--login-only` |
-| Cookie：游客（不登录） | **不能省略 Cookie 参数**：传 `--cookies "<不存在的文件路径>.json"`（见下方说明） |
+| Cookie：游客（不登录） | **不能省略 Cookie 参数**：传 `--cookies "<不存在的文件路径>.json"`，并同时用 `--priority table`（见下方说明） |
 | 网络：本地代理 | `--proxy http://127.0.0.1:7897`（地址以使用者回答为准） |
 | 网络：VPN TUN 模式 | `--network vpn` |
 | 网络：国内直连 | `--network direct` |
@@ -84,9 +89,25 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 信息表格格式 | `--format xlsx` / `csv` / `json` / `all` |
 | 下载位置 | `--output "<dir>"` |
 | 输出文件名 | `--filename "<name>"`（不含扩展名） |
-| 搜索条件 | `-m keyword` / `journal` / `journal_keyword` / `author` / `issn` / `advanced`，配合 `-q` / `-j` / `-a` / `--issn` / `-n` / `--sort relevance` 或 `date` / `--date 2020-2024` / `--type FLA` / `REV` / `SCO` / `--open-access` |
+| 搜索条件 | `-m keyword` / `journal` / `journal_keyword` / `author` / `issn` / `advanced`，配合 `-q` / `-j` / `-a` / `--issn` / `-n` / `--sort relevance` 或 `date` / `--date 2020-2024` / `--type FLA` / `REV` / `SCO` / `--open-access`（各模式支持范围见下方表格） |
 
-**ScienceDirect 游客模式说明**：在非交互环境（AI 工具）中，**不传任何 Cookie 参数并不是游客模式**——脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空时还会尝试通过 CDP 提取，等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件 / 无 cookie 后按游客运行）或内容为 `{}` 的空 JSON 文件；游客通常只能获取元数据，无法下载 PDF。`--browser-cookies` 在磁盘读取为空时同样会在非交互环境自动回退到 CDP 提取。
+**ScienceDirect 筛选参数按模式的支持范围**（脚本会**静默忽略**当前模式不支持的筛选参数，不会报错）：
+
+| 模式 | 除 `-n` / `--sort` 外支持的筛选参数 | 会被忽略的参数 |
+|---|---|---|
+| `keyword` | `-q`、`--date`、`--type` | `-j`、`-a`、`--issn`、`--open-access` |
+| `journal` | `-j`、`--date` | `-q`、`-a`、`--issn`、`--type`、`--open-access` |
+| `journal_keyword` | `-j`、`-q`、`--date` | `-a`、`--issn`、`--type`、`--open-access` |
+| `author` | `-a` | `-q`、`-j`、`--issn`、`--date`、`--type`、`--open-access` |
+| `issn` | `--issn`、`--date` | `-q`、`-j`、`-a`、`--type`、`--open-access` |
+| `advanced` | 全部：`-q`、`-j`、`-a`、`--issn`、`--date`、`--type`、`--open-access` | 无 |
+
+**只要使用者要求开放获取（`--open-access`）、文章类型（`--type`）、日期 + 作者（`--date` + `-a`）、或同时使用多个筛选条件，一律使用 `-m advanced`**（advanced 支持全部 SD 筛选条件；不要把 `--open-access` 或 `--type` 配在其他模式上，它们会被忽略）。
+
+**ScienceDirect 游客模式说明**：在非交互环境（AI 工具）中，**不传任何 Cookie 参数并不是游客模式**——脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空时还会尝试通过 CDP 提取，等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件 / 无 cookie 后按游客运行）或内容为 `{}` 的空 JSON 文件，**并且必须搭配 `--priority table`**；游客通常只能获取元数据，无法下载 PDF。
+- **为什么游客不要用默认的 PDF 优先**：`--priority pdf` / `pdf-only` 的 PDF 降级链会启动调试 Chrome（策略 ①/② 调用 `_launch_chrome_with_debug`，策略 ④ 在刚启动 Chrome 时先提示登录），调试 Profile 会复制默认 Chrome Profile，可能沿用已有登录态；若检测不到机构权限，策略 ①/②/④ 会进入登录等待（每次最长 600 秒），在非交互 AI 环境里表现为长时间卡住。若使用者坚持游客 + 尝试 PDF，先明确告知会打开 Chrome 且可能等待登录，再执行。
+- **严格游客需要本机 Chrome 未登录机构账号**：即使 `--priority table`，若搜索被 Cloudflare 拦截而降级 CDP 搜索（或走策略 ③ CDP PDF），脚本启动的调试 Chrome 仍会通过 `_prepare_debug_profile` 复制默认 Chrome Profile，可能复用浏览器中已有的机构登录态。若要求绝对不使用登录态，请确认 Chrome 已退出机构账号或改用未登录的 Profile。
+- `--browser-cookies` 在磁盘读取为空时同样会在非交互环境自动回退到 CDP 提取。
 
 示例（把 `<skill_dir>`、输出目录、文件名替换为实际值）：
 
@@ -95,7 +116,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --browser-cookies --priority pdf --format xlsx --output "D:/papers" --filename "ml_papers" --proxy http://127.0.0.1:7897
 
 # 期刊浏览（按时间倒序）
-python "<skill_dir>/sd_scraper.py" -m journal -j "Energy" -n 50 --browser-cookies --priority pdf --output "D:/papers" --network direct
+python "<skill_dir>/sd_scraper.py" -m journal -j "Energy" -n 50 --sort date --browser-cookies --priority pdf --output "D:/papers" --network direct
 
 # 作者搜索（仅信息表格）
 python "<skill_dir>/sd_scraper.py" -m author -a "Zhang Wei" -n 30 --browser-cookies --priority table --format xlsx --output "D:/papers"
@@ -118,6 +139,7 @@ python "<skill_dir>/sd_scraper.py" --login-only
   - cmd：`type nul > "%TEMP%\scraper_continue.signal"`
   - PowerShell：`New-Item -ItemType File -Path "$env:TEMP\scraper_continue.signal" -Force`
   - Git Bash：`touch "$TEMP/scraper_continue.signal"`
+- **PDF 下载策略也会触发登录等待**：即使没传登录参数，只要优先级包含 PDF（`--priority pdf` / `pdf-only`），PDF 降级链中策略 ①（Chrome 策略A）、②（主方法）在检测不到机构权限时会调用同一登录等待；策略 ④（DevTools）在刚启动调试 Chrome 时会先提示登录、无权限时再次提示。每次等待最长 600 秒（策略 ④ 可能连续触发两次），未登录或游客模式下可能长时间阻塞；游客请用 `--priority table`（见上方游客模式说明）。
 
 ### INFORMS PubsOnLine
 
@@ -129,15 +151,23 @@ python "<skill_dir>/sd_scraper.py" --login-only
 | Cookie：Chrome 磁盘读取 | `--browser-cookies` |
 | Cookie：Cookie JSON 文件 | `--cookies-file "<path>"` |
 | Cookie：游客（不登录） | 不传任何 Cookie 参数（INFORMS 只有这种情况下才是游客；只能获取元数据，通常无法下载 PDF） |
-| 搜索条件 | `-m keyword` / `journal` / `toc` / `advanced`，配合 `-q` / `-j`（期刊代码，如 `mnsc`）/ `-v` / `-i` / `--author` / `--date` / `-n` / `--sort relevance` 或 `date` |
+| 搜索条件 | `-m keyword` / `journal` / `toc` / `advanced`，配合 `-q` / `-j`（期刊代码，如 `mnsc`）/ `-v` / `-i` / `--author` / `--date` / `-n` / `--sort relevance` 或 `date`（各模式支持范围见下方说明） |
 | 是否下载 PDF | 加 `--download-pdf` 下载；**不加则仅信息表格** |
 | 信息表格格式 | `--format csv`（默认）/ `json` / `xlsx` |
 | 下载位置 | `-o "<dir>"` |
 | 输出文件名 | 无参数，自动命名 `informs_{mode}_{timestamp}` |
 
+**INFORMS 筛选参数按模式的支持范围**（未支持的参数会被忽略）：
+
+- `keyword`：`-q`（可选 `-j` 限定期刊）、`--date`、`--sort`、`-n`。
+- `journal`：仅 `-j`、`-n`（按时间倒序浏览）；**忽略 `--date` / `--sort` / `--author`**。
+- `toc`：`-j`、`-v`、`-i`（返回该卷期全部文章）；**忽略 `-n` / `--date` / `--sort` / `--author`**。
+- `advanced`：`-q`、`-j`、`--author`、`--date`、`--sort`、`-n`（不支持 `-v` / `-i`）。
+- **INFORMS 没有文章类型 / 开放获取筛选参数**：使用者要求按 type / 开放获取筛选时，先说明此限制；若必须在 ScienceDirect 做同类筛选，改用 SD `-m advanced`。需要按 `--date` / `--sort` 筛选时请用 `keyword` 或 `advanced`。
+
 INFORMS 注意事项：
 
-- **没有** `--proxy` / `--network` / `--priority` / `--filename` / `--output` / `--format all`，不要传这些参数；网络走系统代理 / VPN 或环境变量。
+- **没有** `--proxy` / `--network` / `--priority` / `--filename` / `--output` / `--format all`，不要传这些参数。**网络方面**：INFORMS 的 `curl_cffi` Session 只读取代理环境变量（`HTTPS_PROXY` / `HTTP_PROXY`）或走 VPN TUN，**不读取 Windows/macOS 系统代理设置**——`doctor.py` 检测到的系统代理不会自动作用于 INFORMS，除非导出为环境变量；设置命令见 `references/troubleshooting.md` 第 7 节。
 - **不要索取账号密码**（不要使用 `--member` / `--password`）；优先 `--chrome-login` 或 `--browser-cookies`。
 - `--chrome-login` **必须与搜索参数一起使用**（如 `-m keyword -q "..."` 或 `-m journal -j mnsc`）；单独传 `--chrome-login` 会在登录流程结束后因缺少 `-q` 报错退出。其登录等待同样会阻塞等待 `%TEMP%\scraper_continue.signal`（或使用者在终端按 Enter），见上方说明。
 - `--chrome-login` 由脚本自行启动 Chrome（不使用 Playwright），同样受 `references/troubleshooting.md` 第 2 节所述默认 Chrome 路径限制。
@@ -164,12 +194,12 @@ INFORMS **没有** `完成！成果类型：` / `Done! Outcome:` 总结行，也
 - 信息表格已保存：`[CSV] 已保存 → <path>` / `[JSON] 已保存 → <path>` / `[XLSX] 已保存 → <path>`（英文：`[CSV] Saved → <path>` 等）。
 - PDF 下载：`[PDF 下载]  共 N 篇，保存至 <pdf_dir>`（英文：`[PDF Download]  N papers → <pdf_dir>`）；结尾汇总 `[完成] 成功: X  跳过: Y  失败: Z`（英文：`[Done] Success: X  Skipped: Y  Failed: Z`）；最后一行 `[全部完成]` / `[All done]`。
 - 若使用者选择了不下载 PDF（命令未传 `--download-pdf`），脚本不会打印 `[PDF 下载]` 段落——这是**按使用者选择仅保存信息表格**，不是失败；汇报表格路径即可。
-- 若传了 `--download-pdf`：结合 `[完成] 成功/跳过/失败` 数字汇报成功下载篇数与 `<输出目录>/pdfs/` 目录；成功数为 0 时明确说明未下载到 PDF。
+- 若传了 `--download-pdf`：结合 `[完成] 成功/跳过/失败` 数字汇报成功下载篇数与 `<输出目录>/pdfs/` 目录。**注意：成功数为 0 不等于没有 PDF**——跳过项里若包含 `已存在，跳过`（重跑时为已存在的有效 PDF，>10 KB），说明 `pdfs/` 里已有 PDF；汇报前先用 `ls "<输出目录>/pdfs"` 确认实际文件。只有当 `成功: 0` 且 `pdfs/` 中没有有效 PDF 时，才说明未下载到 PDF。
 
 ### 失败原因翻译与建议
 
 - `HTTP 401` / `HTTP 403` / 无下载权限 / 被重定向到登录页 → 机构登录过期或无订阅权限 → 请使用者重新登录（ScienceDirect：`--open-browser-login` 附在完整抓取命令上，或 `--login-only`；INFORMS：`--chrome-login` 配合 `-m`/`-q`）后重试。
-- `Cloudflare` / 人机验证 / JS Challenge → 换用 VPN 或代理（`--proxy` 或系统代理）后重试；ScienceDirect 会自动降级到 CDP 搜索。
+- `Cloudflare` / 人机验证 / JS Challenge → 换用 VPN 或代理（ScienceDirect：`--proxy` 或系统代理 / VPN TUN；INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量或使用 VPN TUN，见 `references/troubleshooting.md` 第 7 节）后重试；ScienceDirect 会自动降级到 CDP 搜索。
 - 无下载按钮 / PDF 下载失败 / 未检测到有效 PDF → 文章可能无 PDF 权限或按钮不可用；信息表格仍可使用，可更换登录方式或网络重试。
 - 搜索返回 0 条 → 关键词过窄、网络被拦或未登录；放宽条件或改用代理。
 

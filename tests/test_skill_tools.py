@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -50,6 +51,38 @@ class TestDoctor(unittest.TestCase):
         data = json.loads(proc.stdout)
         self.assertIn("modules", data)
         self.assertIn("scripts", data)
+
+    def test_doctor_json_ascii_safe_without_utf8_env(self):
+        env = {
+            k: v for k, v in os.environ.items()
+            if k.upper() not in ("PYTHONIOENCODING", "PYTHONUTF8")
+        }
+        proc = subprocess.run(
+            [sys.executable, str(REPO_ROOT / "doctor.py"),
+             "--json", "--skip-network", "--skip-cookies"],
+            capture_output=True, env=env, timeout=60)
+        text = proc.stdout.decode("utf-8")  # 严格 UTF-8 解码，GBK 字节会失败
+        data = json.loads(text)
+        self.assertIn("modules", data)
+        self.assertIn("scripts", data)
+        self.assertTrue(proc.stdout.isascii())
+
+    def test_probe_network_redacts_proxy_credentials(self):
+        import doctor
+        proxy = "http://alice:secretpw@127.0.0.1:7897"
+        label = f"VPN/代理网络 — 通过 {proxy}（来源: 环境变量 HTTPS_PROXY）"
+        fake = types.SimpleNamespace(
+            _detect_network_mode=lambda verbose=False: (proxy, label, None))
+        with mock.patch.dict(sys.modules, {"cdp_scraper": fake}):
+            res = doctor._probe_network()
+            report = doctor.format_report({"network": res})
+        self.assertEqual(res["proxy"], "http://***@127.0.0.1:7897")
+        self.assertNotIn("alice", res["proxy"])
+        self.assertNotIn("secretpw", res["proxy"])
+        self.assertNotIn("alice", res["label"])
+        self.assertNotIn("secretpw", res["label"])
+        self.assertNotIn("alice", report)
+        self.assertNotIn("secretpw", report)
 
     def test_format_report_contains_markers(self):
         import doctor

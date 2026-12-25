@@ -64,9 +64,11 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 ### 其他可选依赖
 
 - `openpyxl`：导出 xlsx。缺失时 INFORMS 会回退保存 CSV；ScienceDirect 同理。
-- `websocket`（安装名 `websocket-client`）：策略 ④ DevTools PDF 拦截下载。
-- `bs4` + `lxml`：INFORMS 页面解析。
+- `websocket`（安装名 `websocket-client`）：策略 ④ DevTools PDF 拦截下载；`cdp_scraper` 模块在顶层 `import websocket`，缺失时 CDP 搜索降级、策略 ③ CDP PDF 与 `doctor.py` 网络检测也会失败（`doctor.py` 提示 `检测失败: No module named 'websocket'`）。
+- `bs4` + `lxml`：INFORMS 页面解析。`bs4` 缺失会导致 INFORMS 解析为空 / 无结果；`lxml` 缺失会在解析时报 `FeatureNotFound` 崩溃。**INFORMS 用户必须补齐两者**。
 - `curl_cffi`、`browser_cookie3`：**必需**，不能省略。
+
+> `doctor.py` 只在缺少**必需**依赖时返回退出码 1；缺少上述可选依赖仍会显示「环境可用」。请阅读 `[WARN] 可选依赖 ... 未安装` 行，按使用者要用的平台 / 流程，说明后果并在征得同意后运行 `setup_env.py`。
 
 ---
 
@@ -135,6 +137,10 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
   - PowerShell：`New-Item -ItemType File -Path "$env:TEMP\scraper_continue.signal" -Force`
   - Git Bash：`touch "$TEMP/scraper_continue.signal"`
 - 信号文件被检测到后会被脚本自动删除；下次登录前脚本也会清理旧信号文件。
+- **PDF 下载策略也会触发同一等待**：ScienceDirect 只要优先级包含 PDF（默认 `--priority pdf` 或 `--priority pdf-only`），PDF 降级链中：
+  - 策略 ①（`download_pdfs_via_chrome`）和策略 ②（`download_pdfs`）自动启动 / 连接调试 Chrome 后，若检测不到机构权限会调用 `_wait_for_login`（最长 600 秒）；
+  - 策略 ④（`download_pdfs_devtools`）在刚启动调试 Chrome 时会先调用 `_prompt_login`，权限检查失败时还会再提示一次；下载过程中遇到 Elsevier CAPTCHA 人机验证时也会调用同一等待（每次最长 600 秒）；
+  - 调试 Chrome 的 Profile 由 `_prepare_debug_profile` 从默认 Chrome Profile 复制，可能沿用已有登录态；若本机 Chrome 未登录，这些策略会进入等待。**游客 / 未登录用户请改用 `--priority table`**，不要用 PDF 优先，否则在非交互 AI 环境中可能长时间卡住。
 
 ### 注意事项
 
@@ -163,7 +169,7 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 6. **先检查再重试**：`python "<skill_dir>/doctor.py" --skip-network`，确认 Cookie 计数大于 0 再抓取。
 7. **游客模式（两个平台不同）**：
    - **INFORMS**：不传 `--browser-cookies` / `--chrome-login` / `--cookies-file` 即为游客，只能获取元数据，通常无法下载 PDF。
-   - **ScienceDirect**：**不能靠不传参数实现游客**。非交互环境（AI 工具）下不传 Cookie 参数时，脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空还会通过 CDP 提取——等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件后按游客运行）或内容为 `{}` 的空 JSON 文件；此时通常只能获取元数据，无法下载 PDF。
+   - **ScienceDirect**：**不能靠不传参数实现游客**。非交互环境（AI 工具）下不传 Cookie 参数时，脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空还会通过 CDP 提取——等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件后按游客运行）或内容为 `{}` 的空 JSON 文件；此时通常只能获取元数据，无法下载 PDF。**游客必须同时指定 `--priority table`**：`--priority pdf` / `pdf-only` 会启动调试 Chrome 并可能进入登录等待（见第 3 节），在非交互环境最长阻塞 600 秒/策略。另外，CDP 搜索降级与策略 ③/④ 使用的调试 Chrome 会复制默认 Chrome Profile（`_prepare_debug_profile`），可能沿用已有机构登录；**严格游客需确认本机 Chrome 未登录机构账号**。
 8. **安全**：不要把 Cookie 文件内容、Cookie 值粘贴到对话或日志中；脚本也只统计数量，不输出值。
 
 ---
@@ -205,7 +211,7 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 处理：
 
 1. ScienceDirect 在搜索失败时会**自动降级到 CDP 搜索**（使用真实 Chrome 窗口），等待它完成即可；不要强行终止。
-2. 换用 VPN / 代理（`--proxy http://127.0.0.1:7897` 或系统代理 / VPN TUN），或切换节点后重试。
+2. 换用 VPN / 代理（ScienceDirect：`--proxy http://127.0.0.1:7897` 或系统代理 / VPN TUN；INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 或使用 VPN TUN，见第 7 节），或切换节点后重试。
 3. 单独使用独立 CDP 工具（中国大陆网络更稳）：
    ```bash
    python "<skill_dir>/extract_cookies_cdp.py"
@@ -237,8 +243,23 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
 - `--network direct` 明确不使用代理，适合校园网 / 机构 VPN 已全局接管的情况。
 - 代理地址要包含 `http://`（不写时脚本会自动补 `http://`）；端口以使用者本地代理软件设置为准，不要猜测。
 - 使用前先用 `python "<skill_dir>/doctor.py"` 查看 `[INFO] 网络：...` 是否识别正确。
-- 若代理软件需认证，使用 `http://user:pass@host:port` 形式（注意不要泄露到公开日志）。
-- **INFORMS 脚本没有 `--proxy` / `--network` 参数**：它走系统代理 / VPN 或环境变量（`HTTPS_PROXY` / `HTTP_PROXY`）。需要指定代理时，请设置环境变量或开启系统代理 / VPN。
+- 若代理软件需要认证，请使用者在本机自行传入含认证信息的地址，不要把带密码的地址粘贴到对话、文档或公开日志中。
+- **INFORMS 脚本没有 `--proxy` / `--network` 参数**：其 `curl_cffi` Session 未显式设置代理，只会读取代理环境变量（`HTTPS_PROXY` / `HTTP_PROXY`）或走 VPN TUN；**不会读取 Windows / macOS 系统代理**——`doctor.py` 检测到的「Windows 系统代理」/「macOS 系统代理」不会自动作用于 INFORMS，除非把同一地址导出为环境变量。需要代理时，在运行命令的**同一个终端**里设置环境变量：
+
+  Git Bash：
+  ```bash
+  HTTPS_PROXY=http://127.0.0.1:7897 HTTP_PROXY=http://127.0.0.1:7897 python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  ```
+  PowerShell：
+  ```powershell
+  $env:HTTPS_PROXY="http://127.0.0.1:7897"; $env:HTTP_PROXY="http://127.0.0.1:7897"; python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  ```
+  cmd：
+  ```cmd
+  set "HTTPS_PROXY=http://127.0.0.1:7897" && set "HTTP_PROXY=http://127.0.0.1:7897" && python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf -o "D:/papers"
+  ```
+
+  代理地址与端口以使用者本机代理软件为准，不要猜测；若使用 VPN TUN 模式则无需设置环境变量。
 
 ---
 
@@ -270,7 +291,7 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
    - 重跑同一输出目录不会重复下载已存在的有效 PDF。
 4. INFORMS：
    - 确认命令已加 `--download-pdf`；再用 `--chrome-login`（必须搭配 `-m`/`-q` 等搜索参数）获取完整 session cookie。
-   - 查看 `[完成] 成功/跳过/失败`：跳过通常表示无 DOI 或无法构造 PDF 链接，失败多为 401/403/429 或非 PDF 响应；成功为 0 表示未下载到 PDF。
+   - 查看 `[完成] 成功/跳过/失败`：跳过包括无 DOI 与**已存在的有效 PDF（>10 KB，日志显示 `已存在，跳过`）**；失败多为 401/403/429 或非 PDF 响应。**成功为 0 不一定是未下载到 PDF**：若跳过项都是已存在的 PDF，说明 `pdfs/` 里已有文件，先 `ls "<输出目录>/pdfs"` 确认；只有当 `成功: 0` 且目录中没有有效 PDF 时，才说明未下载到 PDF。
    - 确认机构订阅该期刊；403 连续 3 次会停止，需重新登录。
 5. 确认文章本身是否有下载按钮 / 是否开放获取；部分最新文章或非订阅文章确实无 PDF 权限。
 6. 如果确实拿不到 PDF，明确告诉使用者：已保存信息表格（给出路径，SD 看 `信息表格：`，INFORMS 看 `[CSV]/[JSON]/[XLSX] 已保存 →`），并说明可能原因；INFORMS 若未传 `--download-pdf` 要说明这是按选择仅保存表格。不要谎称下载成功。

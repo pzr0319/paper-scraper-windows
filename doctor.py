@@ -15,6 +15,7 @@ import importlib.util
 import json
 import os
 import platform
+import re
 import shutil
 import sys
 
@@ -34,7 +35,7 @@ MODULES = (
     ("curl_cffi", True, "TLS 指纹搜索/PDF 直连（必需）"),
     ("browser_cookie3", True, "从 Chrome 磁盘读取 Cookie（必需）"),
     ("openpyxl", False, "xlsx 导出"),
-    ("websocket", False, "DevTools PDF 下载"),
+    ("websocket", False, "CDP 搜索/PDF 与网络检测（cdp_scraper 依赖）"),
     ("playwright", False, "Chrome 策略A/主方法 PDF 下载"),
     ("bs4", False, "INFORMS 页面解析"),
     ("lxml", False, "INFORMS HTML 解析后端"),
@@ -140,6 +141,13 @@ def check_cookies():
     return _probe_cookies()
 
 
+def _redact_proxy(value):
+    """抹掉代理 URL 中的 user:pass@ 认证信息，避免输出到终端 / JSON。"""
+    if not isinstance(value, str) or not value:
+        return value
+    return re.sub(r"://[^/@]+@", "://***@", value)
+
+
 def _probe_network():
     """调用 cdp_scraper 的网络探测逻辑（延迟导入，避免顶层加载第三方依赖）。"""
     try:
@@ -148,11 +156,19 @@ def _probe_network():
         import cdp_scraper
         proxy, label, vpn_adapter = cdp_scraper._detect_network_mode(verbose=False)
     except Exception as exc:
-        return {"proxy": None, "label": f"检测失败: {exc}", "vpn_adapter": None}
+        return {
+            "proxy": None,
+            "label": _redact_proxy(f"检测失败: {exc}"),
+            "vpn_adapter": None,
+        }
 
     if label is None:
         label = "未检测到 VPN/代理接口"
-    return {"proxy": proxy, "label": label, "vpn_adapter": vpn_adapter}
+    return {
+        "proxy": _redact_proxy(proxy),
+        "label": _redact_proxy(label),
+        "vpn_adapter": vpn_adapter,
+    }
 
 
 def check_network():
@@ -268,7 +284,9 @@ def main(argv=None):
     )
 
     if args.json:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        # ensure_ascii=True 让 JSON 在管道 / GBK 终端下也只输出纯 ASCII 字节，
+        # 任何 UTF-8 消费者与 json.loads 都能稳定解析。
+        print(json.dumps(result, ensure_ascii=True, indent=2))
     else:
         print(format_report(result))
 
