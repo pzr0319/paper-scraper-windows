@@ -14,7 +14,8 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 
 前提与边界：
 
-- 平台：Windows / macOS / Linux，Python 3.8 及以上；本机已安装 Google Chrome 并登录机构账号。
+- 平台：Windows / macOS（完整支持）；Linux 不推荐——两个抓取脚本自动启动 Chrome / 登录的路径按 macOS 硬编码，Linux 下无法按本文档完成登录与 CDP 流程。Python 3.8 及以上；本机已安装 Google Chrome 并登录机构账号。
+- Chrome 需装在默认路径（Windows `C:/Program Files/Google/Chrome/Application/chrome.exe`，macOS `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`）；仅装在 `%LOCALAPPDATA%` 时 `doctor.py` 可能显示 OK，但脚本自动启动 Chrome 会找不到，详见 `references/troubleshooting.md` 第 2 节。
 - **绝不索取、记录或传递账号密码**；只借用使用者本机 Chrome 已有的登录态。
 - **不绕过付费墙**：只下载使用者机构订阅或开放获取的论文。
 - 遵守脚本默认限速（请求间隔 2–5 秒），不得调低，不得并发刷取。
@@ -40,8 +41,8 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
      python "<skill_dir>/setup_env.py" --yes
      ```
    - 安装完成后重新运行 `doctor.py` 确认。**未经使用者同意不得自动安装。**
-3. 若报告 `[MISSING] 未找到 Chrome`：按 `references/troubleshooting.md` 第 2 节引导安装 / 配置 Chrome。
-4. 若 `[INFO] Chrome Cookie` 数量为 0：按 `references/troubleshooting.md` 引导使用者登录机构账号（ScienceDirect 可用 `--open-browser-login`，INFORMS 可用 `--chrome-login`）或改用其他 Cookie 来源。
+3. 若报告 `[MISSING] 未找到 Chrome`：按 `references/troubleshooting.md` 第 2 节安装 Chrome 到默认系统路径（`CHROME_BIN` 不能修复主流程的 Chrome 启动）。
+4. 若 `[INFO] Chrome Cookie` 数量为 0：按 `references/troubleshooting.md` 引导使用者登录机构账号（ScienceDirect：把 `--open-browser-login` 附在完整抓取命令上，或运行 `--login-only`；INFORMS：`--chrome-login` 必须配合 `-m`/`-q` 等搜索参数）或改用其他 Cookie 来源。
 
 ## 步骤 1：在对话中询问使用者（必须）
 
@@ -51,7 +52,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 |---|--------|---------|------|
 | 1 | 平台 | ScienceDirect 或 INFORMS PubsOnLine | 决定使用哪组脚本与参数 |
 | 2 | 登录状态 | — | 是否已在**本机 Chrome** 登录机构账号；未登录先引导登录 |
-| 3 | Cookie 来源 | browser_cookie3 从 Chrome 磁盘读取 | 已登录自动读取；失败可 CDP 提取、Cookie JSON 文件或先打开 Chrome 登录；INFORMS 最推荐 `--chrome-login` |
+| 3 | Cookie 来源 | ScienceDirect：browser_cookie3 读 Chrome 磁盘；INFORMS：`--chrome-login` | 已登录自动读取；失败可 CDP 提取（需要 Playwright）、Cookie JSON 文件或先登录 Chrome。若使用者选择「游客」：INFORMS 不传 Cookie 参数；ScienceDirect 不能靠省略参数，见步骤 2 说明 |
 | 4 | 网络环境 | 自动检测到的 VPN / 代理 | 询问是否有本地代理地址（如 `http://127.0.0.1:7897`）、VPN TUN 模式，还是国内直连 |
 | 5 | 搜索条件 | — | 搜索模式（关键词 / 期刊 / 作者 / ISSN 等）、关键词、数量 `-n`（SD 默认 50，INFORMS 默认 100）、排序、年份范围、文章类型、是否仅开放获取 |
 | 6 | 下载优先级 | PDF 优先，失败回退信息表格 | 可选仅信息表格或仅 PDF；ScienceDirect 用 `--priority`，INFORMS 用是否加 `--download-pdf` |
@@ -71,8 +72,8 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 |---|---|
 | Cookie：Chrome 磁盘读取 | `--browser-cookies` |
 | Cookie：Cookie JSON 文件 | `--cookies "<path>"` |
-| Cookie：先打开 Chrome 登录 | `--open-browser-login`（只登录不抓取可加 `--login-only`） |
-| Cookie：游客（不登录） | 不传 Cookie 参数（只能获取元数据，通常无法下载 PDF） |
+| Cookie：先打开 Chrome 登录 | `--open-browser-login`（附在完整抓取命令上，登录后自动提取 Cookie 并继续）；仅登录不抓取用 `--login-only` |
+| Cookie：游客（不登录） | **不能省略 Cookie 参数**：传 `--cookies "<不存在的文件路径>.json"`（见下方说明） |
 | 网络：本地代理 | `--proxy http://127.0.0.1:7897`（地址以使用者回答为准） |
 | 网络：VPN TUN 模式 | `--network vpn` |
 | 网络：国内直连 | `--network direct` |
@@ -84,6 +85,8 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 下载位置 | `--output "<dir>"` |
 | 输出文件名 | `--filename "<name>"`（不含扩展名） |
 | 搜索条件 | `-m keyword` / `journal` / `journal_keyword` / `author` / `issn` / `advanced`，配合 `-q` / `-j` / `-a` / `--issn` / `-n` / `--sort relevance` 或 `date` / `--date 2020-2024` / `--type FLA` / `REV` / `SCO` / `--open-access` |
+
+**ScienceDirect 游客模式说明**：在非交互环境（AI 工具）中，**不传任何 Cookie 参数并不是游客模式**——脚本会自动用 `browser_cookie3` 读取本机 Chrome Cookie，读取为空时还会尝试通过 CDP 提取，等于隐式使用使用者的登录态。若使用者明确选择游客，须传 `--cookies "<不存在的文件路径>.json"`（脚本提示找不到文件 / 无 cookie 后按游客运行）或内容为 `{}` 的空 JSON 文件；游客通常只能获取元数据，无法下载 PDF。`--browser-cookies` 在磁盘读取为空时同样会在非交互环境自动回退到 CDP 提取。
 
 示例（把 `<skill_dir>`、输出目录、文件名替换为实际值）：
 
@@ -100,10 +103,21 @@ python "<skill_dir>/sd_scraper.py" -m author -a "Zhang Wei" -n 30 --browser-cook
 # 高级搜索（关键词 + 年份 + 综述）
 python "<skill_dir>/sd_scraper.py" -m advanced -q "deep learning" --date 2021-2024 --type REV -n 20 --browser-cookies --priority pdf --output "D:/papers" --filename "dl_review"
 
-# 需要先登录机构账号时
-python "<skill_dir>/sd_scraper.py" --open-browser-login
-# 使用者在弹出的 Chrome 完成登录后，再执行上面的抓取命令
+# 需要先登录机构账号时（推荐：把 --open-browser-login 附在完整抓取命令上，登录后自动提取 Cookie 并继续抓取）
+python "<skill_dir>/sd_scraper.py" -m keyword -q "machine learning" -n 10 --open-browser-login --priority pdf --output "D:/papers"
+
+# 仅登录、不抓取：必须用 --login-only（它会自动启用 --open-browser-login）
+python "<skill_dir>/sd_scraper.py" --login-only
 ```
+
+**ScienceDirect 登录说明**：
+
+- 不要单独运行 `--open-browser-login` 且不带 `-m`：非交互环境下脚本只会打印帮助并退出，不会打开 Chrome。仅登录请用 `--login-only`，或把 `--open-browser-login` 附在完整抓取命令上。
+- 两个登录参数都依赖 Playwright；未安装会报 `[错误] 需要 playwright：pip install playwright`。
+- **非交互 AI 环境的等待机制**：脚本打开 Chrome 后会阻塞等待使用者登录确认（最长 10 分钟）。AI 通过非交互 Shell 运行时，脚本等待信号文件 `%TEMP%\scraper_continue.signal`（实际路径以脚本打印的 `非交互模式 — 请在以下路径创建信号文件` 为准）：请让使用者在 Chrome 完成登录后创建该文件，或**推荐让使用者在自己终端运行登录命令并在登录后按 Enter**：
+  - cmd：`type nul > "%TEMP%\scraper_continue.signal"`
+  - PowerShell：`New-Item -ItemType File -Path "$env:TEMP\scraper_continue.signal" -Force`
+  - Git Bash：`touch "$TEMP/scraper_continue.signal"`
 
 ### INFORMS PubsOnLine
 
@@ -114,6 +128,7 @@ python "<skill_dir>/sd_scraper.py" --open-browser-login
 | Cookie：弹出 Chrome 手动登录（最推荐） | `--chrome-login` |
 | Cookie：Chrome 磁盘读取 | `--browser-cookies` |
 | Cookie：Cookie JSON 文件 | `--cookies-file "<path>"` |
+| Cookie：游客（不登录） | 不传任何 Cookie 参数（INFORMS 只有这种情况下才是游客；只能获取元数据，通常无法下载 PDF） |
 | 搜索条件 | `-m keyword` / `journal` / `toc` / `advanced`，配合 `-q` / `-j`（期刊代码，如 `mnsc`）/ `-v` / `-i` / `--author` / `--date` / `-n` / `--sort relevance` 或 `date` |
 | 是否下载 PDF | 加 `--download-pdf` 下载；**不加则仅信息表格** |
 | 信息表格格式 | `--format csv`（默认）/ `json` / `xlsx` |
@@ -124,6 +139,8 @@ INFORMS 注意事项：
 
 - **没有** `--proxy` / `--network` / `--priority` / `--filename` / `--output` / `--format all`，不要传这些参数；网络走系统代理 / VPN 或环境变量。
 - **不要索取账号密码**（不要使用 `--member` / `--password`）；优先 `--chrome-login` 或 `--browser-cookies`。
+- `--chrome-login` **必须与搜索参数一起使用**（如 `-m keyword -q "..."` 或 `-m journal -j mnsc`）；单独传 `--chrome-login` 会在登录流程结束后因缺少 `-q` 报错退出。其登录等待同样会阻塞等待 `%TEMP%\scraper_continue.signal`（或使用者在终端按 Enter），见上方说明。
+- `--chrome-login` 由脚本自行启动 Chrome（不使用 Playwright），同样受 `references/troubleshooting.md` 第 2 节所述默认 Chrome 路径限制。
 - 示例：
   ```bash
   python "<skill_dir>/informs_scraper.py" -m keyword -q "supply chain" -n 10 --browser-cookies --download-pdf --format csv -o "D:/papers"
@@ -132,15 +149,26 @@ INFORMS 注意事项：
 
 ## 步骤 3：汇报结果
 
-识别脚本结尾总结行：中文版为 `完成！成果类型：`，英文版为 `Done! Outcome:`。据此**明确**告诉使用者：
+### ScienceDirect 输出
 
-- 拿到 PDF：PDF 篇数 + PDF 目录（两个平台均输出在 `<输出目录>/pdfs/`）。
+识别结尾总结行 `完成！成果类型：`（英文版 `Done! Outcome:`），据此**明确**告诉使用者：
+
+- 拿到 PDF：PDF 篇数 + PDF 目录（`<输出目录>/pdfs/`）。
 - 仅信息表格：明确说明未下载到 PDF（附脚本给出的原因，如未登录、无权限、Cloudflare 风控、无下载按钮等），并给出信息表格路径。
-- 同时报告输出目录（`输出目录：` / `Output directory:`）与信息表格文件名（`信息表格：` / `Info table:`）。
+- 同时报告 `输出目录：` / `Output directory:`、`PDF 目录：` / `PDF directory:`、`信息表格：` / `Info table:`。
 
-失败原因翻译与建议：
+### INFORMS 输出
 
-- `HTTP 401` / `HTTP 403` / 无下载权限 / 被重定向到登录页 → 机构登录过期或无订阅权限 → 请使用者重新登录（ScienceDirect：`--open-browser-login`；INFORMS：`--chrome-login`）后重试。
+INFORMS **没有** `完成！成果类型：` / `Done! Outcome:` 总结行，也没有 `输出目录：` / `信息表格：` 标签；需从以下输出识别：
+
+- 信息表格已保存：`[CSV] 已保存 → <path>` / `[JSON] 已保存 → <path>` / `[XLSX] 已保存 → <path>`（英文：`[CSV] Saved → <path>` 等）。
+- PDF 下载：`[PDF 下载]  共 N 篇，保存至 <pdf_dir>`（英文：`[PDF Download]  N papers → <pdf_dir>`）；结尾汇总 `[完成] 成功: X  跳过: Y  失败: Z`（英文：`[Done] Success: X  Skipped: Y  Failed: Z`）；最后一行 `[全部完成]` / `[All done]`。
+- 若使用者选择了不下载 PDF（命令未传 `--download-pdf`），脚本不会打印 `[PDF 下载]` 段落——这是**按使用者选择仅保存信息表格**，不是失败；汇报表格路径即可。
+- 若传了 `--download-pdf`：结合 `[完成] 成功/跳过/失败` 数字汇报成功下载篇数与 `<输出目录>/pdfs/` 目录；成功数为 0 时明确说明未下载到 PDF。
+
+### 失败原因翻译与建议
+
+- `HTTP 401` / `HTTP 403` / 无下载权限 / 被重定向到登录页 → 机构登录过期或无订阅权限 → 请使用者重新登录（ScienceDirect：`--open-browser-login` 附在完整抓取命令上，或 `--login-only`；INFORMS：`--chrome-login` 配合 `-m`/`-q`）后重试。
 - `Cloudflare` / 人机验证 / JS Challenge → 换用 VPN 或代理（`--proxy` 或系统代理）后重试；ScienceDirect 会自动降级到 CDP 搜索。
 - 无下载按钮 / PDF 下载失败 / 未检测到有效 PDF → 文章可能无 PDF 权限或按钮不可用；信息表格仍可使用，可更换登录方式或网络重试。
 - 搜索返回 0 条 → 关键词过窄、网络被拦或未登录；放宽条件或改用代理。
