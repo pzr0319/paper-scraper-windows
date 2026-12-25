@@ -6,7 +6,10 @@ Fallback strategy:
   Search: curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when blocked)
   PDF:    Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
   Output: launch directory (default) → --output custom path (user-specified has highest priority)
-  Network: auto-detect VPN/proxy (preferred) → ask user if undetected → domestic direct
+  Network: interactive terminal asks user first (auto-detect is only a default suggestion);
+           non-interactive auto-detects VPN/proxy (preferred) → domestic direct
+  Ask-first: interactive mode asks login status / cookie source / network / search params /
+             download priority / format / output location / filename
 
 Usage:
     python sd_scraper_en.py                                    # Interactive wizard
@@ -81,14 +84,24 @@ except ImportError:
 _NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vpn-tun"|"direct"}
 
 
-def _select_network(ask=None, cli_proxy=None, cli_network=None):
+def _is_interactive_stdin():
+    """Whether stdin is an interactive terminal (TTY). False in Claude/agent environments."""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def _select_network(ask=None, cli_proxy=None, cli_network=None, ask_first=False):
     """Determine and cache the network mode for this run.
 
     Priority:
-      1. Explicit user choice (--proxy / --network / interactive input)
-      2. Auto-detected VPN/proxy interface (VPN preferred)
-      3. Not detected → ask the user
-      4. Truly none → domestic direct connection
+      1. Explicit CLI choice (--proxy / --network) — already answered by user
+      2. Interactive environment (ask_first=True) → ask the user first
+         (auto-detection result is only a default suggestion)
+      3. Non-interactive → auto-detected VPN/proxy interface (VPN preferred, most convenient)
+      4. Not detected and can ask → ask the user
+      5. Truly none → domestic direct connection
     Returns {"proxy", "label", "mode"}.
     """
     if _NETWORK_SELECTION:
@@ -96,36 +109,42 @@ def _select_network(ask=None, cli_proxy=None, cli_network=None):
 
     proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
 
+    def _from_choice(choice):
+        if choice[0] == "proxy" and choice[1]:
+            p = choice[1].strip()
+            if "://" not in p:
+                p = "http://" + p
+            return {"proxy": p, "mode": "proxy",
+                    "label": f"VPN/proxy network — via {p} (confirmed by user)"}
+        if choice[0] == "vpn-tun":
+            return {"proxy": None, "mode": "vpn-tun",
+                    "label": "VPN virtual adapter mode — confirmed by user"}
+        return {"proxy": None, "mode": "direct",
+                "label": "Domestic direct connection — confirmed by user"}
+
     if cli_proxy:
-        proxy = cli_proxy.strip()
-        if "://" not in proxy:
-            proxy = "http://" + proxy
-        result = {"proxy": proxy, "mode": "proxy",
-                  "label": f"User-specified VPN/proxy — via {proxy}"}
+        p = cli_proxy.strip()
+        if "://" not in p:
+            p = "http://" + p
+        result = {"proxy": p, "mode": "proxy",
+                  "label": f"User-specified VPN/proxy — via {p}"}
     elif cli_network == "direct":
         result = {"proxy": None, "mode": "direct",
                   "label": "Domestic direct connection — user chose no proxy"}
-    elif cli_network == "vpn" and not proxy:
-        result = {"proxy": None, "mode": "vpn-tun",
-                  "label": "VPN mode — user-specified (no HTTP proxy address detected, using system VPN routing)"}
+    elif cli_network == "vpn":
+        if proxy:
+            result = {"proxy": proxy, "mode": "proxy", "label": label}
+        else:
+            result = {"proxy": None, "mode": "vpn-tun",
+                      "label": "VPN mode — user-specified (no HTTP proxy address detected, using system VPN routing)"}
+    elif ask is not None and ask_first:
+        result = _from_choice(ask())
     elif proxy:
         result = {"proxy": proxy, "mode": "proxy", "label": label}
     elif vpn_adapter:
         result = {"proxy": None, "mode": "vpn-tun", "label": label}
     elif ask is not None:
-        choice = ask()
-        if choice[0] == "proxy" and choice[1]:
-            p = choice[1].strip()
-            if "://" not in p:
-                p = "http://" + p
-            result = {"proxy": p, "mode": "proxy",
-                      "label": f"VPN/proxy network — via {p} (provided by user)"}
-        elif choice[0] == "vpn-tun":
-            result = {"proxy": None, "mode": "vpn-tun",
-                      "label": "VPN virtual adapter mode — confirmed by user (no HTTP proxy address detected)"}
-        else:
-            result = {"proxy": None, "mode": "direct",
-                      "label": "Domestic direct connection — no proxy/VPN adapter detected and user confirmed direct"}
+        result = _from_choice(ask())
     else:
         result = {"proxy": None, "mode": "direct",
                   "label": "Domestic direct connection — no HTTP proxy or VPN virtual adapter detected"}
@@ -143,25 +162,66 @@ def _network_proxy():
 
 
 def _ask_network_choice():
-    """Ask the user which network to use when no VPN/proxy interface is detected."""
-    print("\n[Network] No VPN/proxy interface auto-detected (no proxy env vars, system proxy or VPN adapter).")
-    print("  Please confirm your network environment:")
-    print("    1. VPN/proxy (optional: enter proxy URL e.g. http://127.0.0.1:7897; Enter = TUN mode)")
-    print("    2. Domestic direct connection")
+    """Ask the user which network to use (auto-detection is only a default suggestion)."""
+    proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
+    print("\n[Network Environment]")
     try:
-        raw = input("  Choose [1/2, default 2]: ").strip()
-    except EOFError:
-        print("  (Non-interactive environment: continuing with domestic direct; pass --proxy URL or --network vpn for VPN)")
+        if proxy:
+            print(f"  Auto-detected: {label}")
+            print("  Please confirm the network to use:")
+            print(f"    1. Use detected VPN/proxy {proxy} (default)")
+            print("    2. Use another VPN/proxy (enter proxy URL)")
+            print("    3. VPN TUN adapter mode (no proxy URL needed)")
+            print("    4. Domestic direct connection")
+            raw = input("  Choose [1-4, default 1]: ").strip() or "1"
+            if raw == "2":
+                try:
+                    addr = input("  Proxy URL (e.g. http://127.0.0.1:7897): ").strip()
+                except EOFError:
+                    addr = ""
+                return ("proxy", addr) if addr else ("proxy", proxy)
+            if raw == "3":
+                return ("vpn-tun", None)
+            if raw == "4":
+                return ("direct", None)
+            return ("proxy", proxy)
+        if vpn_adapter:
+            print(f"  Auto-detected: {label}")
+            print("  Please confirm the network to use:")
+            print("    1. Use detected VPN virtual adapter (default)")
+            print("    2. Use a VPN/proxy (enter proxy URL)")
+            print("    3. Domestic direct connection")
+            raw = input("  Choose [1-3, default 1]: ").strip() or "1"
+            if raw == "2":
+                try:
+                    addr = input("  Proxy URL (e.g. http://127.0.0.1:7897): ").strip()
+                except EOFError:
+                    addr = ""
+                return ("proxy", addr) if addr else ("vpn-tun", None)
+            if raw == "3":
+                return ("direct", None)
+            return ("vpn-tun", None)
+        print("  Auto-detection: no VPN/proxy interface detected (no proxy env vars, system proxy or VPN adapter).")
+        print("  Please confirm your network environment:")
+        print("    1. VPN/proxy (enter proxy URL, e.g. http://127.0.0.1:7897)")
+        print("    2. VPN TUN mode (no proxy URL)")
+        print("    3. Domestic direct connection (default)")
+        raw = input("  Choose [1-3, default 3]: ").strip() or "3"
+        if raw == "1":
+            try:
+                addr = input("  Proxy URL (e.g. http://127.0.0.1:7897): ").strip()
+            except EOFError:
+                addr = ""
+            return ("proxy", addr) if addr else ("direct", None)
+        if raw == "2":
+            return ("vpn-tun", None)
         return ("direct", None)
-    if raw in ("1", "vpn", "VPN", "proxy"):
-        try:
-            addr = input("  Proxy URL (press Enter for TUN mode): ").strip()
-        except EOFError:
-            addr = ""
-        if addr:
-            return ("proxy", addr)
-        return ("vpn-tun", None)
-    return ("direct", None)
+    except EOFError:
+        if proxy:
+            return ("proxy", proxy)
+        if vpn_adapter:
+            return ("vpn-tun", None)
+        return ("direct", None)
 
 
 def _proxy_kwargs():
@@ -1917,42 +1977,55 @@ def _input_optional(prompt):
     raw = input(f"{prompt} [leave blank to skip]: ").strip()
     return raw if raw else None
 
-def interactive_mode():
-    print("=" * 60)
-    print("  ScienceDirect Paper Scraper v2.1")
-    print("=" * 60)
 
-    # ── Network detection: VPN/proxy first → ask user → domestic direct ──
-    _select_network(ask=_ask_network_choice)
+# ── Ask the user: login status / cookie source / download settings ───────────
 
-    # ── Cookie: browser_cookie3 preferred → CDP fallback ──────────
-    print("\n[Institutional Cookies — TLS preferred, CDP fallback]")
-    print("  1. Auto-read from Chrome (recommended, TLS fingerprint first)")
-    print("  2. Specify a cookie JSON file")
-    print("  3. Skip — run as guest")
-    cookie_choice = input("  Choose [1/2/3, default 1]: ").strip() or "1"
+def _ask_login_cookie_choice():
+    """Ask the user about login status and cookie source. Returns a dict."""
+    print("\n[Login Status & Cookie Source]")
+    print("  Please confirm: are you logged in to your institutional account in local Chrome?")
+    print("    1. Yes — auto-read cookies (browser_cookie3 from disk preferred)")
+    print("    2. Yes — extract via CDP from real Chrome (incl. session cookies)")
+    print("    3. Use a manually exported Cookie JSON file")
+    print("    4. Not logged in — open Chrome to log in first")
+    print("    5. Not logged in — continue as guest (metadata only, usually no PDF)")
+    raw = input("  Choose [1-5, default 1]: ").strip() or "1"
+    if raw == "2":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": True, "open_login": False}
+    if raw == "3":
+        path = _input_optional("  Cookie file path (e.g. cookies.json)")
+        return {"cookies_file": path, "use_browser_cookies": False,
+                "use_cdp_cookies": False, "open_login": False}
+    if raw == "4":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": True, "open_login": True}
+    if raw == "5":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": False, "open_login": False}
+    # 1 / default: logged in, auto-read; if browser_cookie3 missing, use CDP
+    if HAS_BROWSER_COOKIE3:
+        return {"cookies_file": None, "use_browser_cookies": True,
+                "use_cdp_cookies": False, "open_login": False}
+    print("  (browser_cookie3 not installed; will extract cookies via CDP instead)")
+    return {"cookies_file": None, "use_browser_cookies": False,
+            "use_cdp_cookies": True, "open_login": False}
 
-    cookies_file = None
-    use_browser_cookies = False
-    use_cdp_cookies = False
-    if cookie_choice == "1":
-        if HAS_BROWSER_COOKIE3:
-            use_browser_cookies = True
-            print("  → Will use browser_cookie3 to read cookies from Chrome disk")
-            print("    Prerequisite: Log in to ScienceDirect via institutional account in Chrome first")
-        else:
-            print("  ⚠️  browser_cookie3 not installed, falling back to CDP")
-            print("    Will launch Chrome debug mode and extract complete cookies (incl. session) via CDP")
-            use_cdp_cookies = True
-    elif cookie_choice == "2":
-        cookies_file = _input_optional("  Cookie file path (e.g. cookies.json)")
 
-    scraper = ScienceDirectScraper(cookies_file=cookies_file, use_browser_cookies=use_browser_cookies)
-
-    # browser_cookie3 unavailable/empty → actually extract cookies via CDP debug Chrome
-    if use_cdp_cookies or (cookie_choice == "1" and not scraper._cookie_dict):
-        if not use_cdp_cookies:
-            print("  ⚠️  browser_cookie3 returned no valid cookies; trying CDP extraction…")
+def _ask_cookie_fallback(scraper, reason):
+    """When cookie reading fails (interactive), ask the user what to do next.
+    Returns False to exit, True to continue."""
+    print(f"\n  ⚠️  {reason}")
+    print("  Please choose the next step:")
+    print("    1. Extract via CDP from Chrome (incl. session cookies, default)")
+    print("    2. Use a manual Cookie JSON file")
+    print("    3. Continue as guest (metadata only, PDF may fail)")
+    print("    4. Exit (check Chrome login status and rerun)")
+    try:
+        raw = input("  Choose [1-4, default 1]: ").strip() or "1"
+    except EOFError:
+        return True
+    if raw == "1":
         try:
             _, needs_login = scraper._ensure_cookies_with_cdp()
             if scraper._cookie_dict:
@@ -1963,11 +2036,157 @@ def interactive_mode():
                 print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
         except Exception as e:
             print(f"  ⚠️  CDP cookie extraction failed: {e}")
+        return True
+    if raw == "2":
+        path = _input_optional("  Cookie file path (e.g. cookies.json)")
+        if path:
+            scraper._load_cookies(path)
+        if not scraper._cookie_dict:
+            print("  ⚠️  No valid cookies from that file; continuing without cookies")
+        return True
+    if raw == "4":
+        return False
+    print("  → Continuing as guest (metadata only)")
+    return True
 
-    # Warn if browser cookies were still empty
-    if cookie_choice == "1" and not scraper._cookie_dict:
-        print("  ⚠️  No valid cookies read. Please verify Chrome is logged in to your institution.")
-        print("  Tip: run python extract_cookies_cdp.py to launch Chrome and extract cookies")
+
+def _setup_scraper_interactive():
+    """Interactive: ask login status → cookie source → create scraper → ask again on failure.
+    Returns ScienceDirectScraper, or None if the user chose to exit."""
+    info = _ask_login_cookie_choice()
+    scraper = ScienceDirectScraper(
+        cookies_file=info["cookies_file"],
+        use_browser_cookies=info["use_browser_cookies"],
+    )
+
+    if info["open_login"]:
+        ok = scraper.open_chrome_for_login(keep_page_open=True)
+        if not ok:
+            return None
+        info["use_cdp_cookies"] = True
+
+    if info["use_cdp_cookies"]:
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+            if needs_login:
+                print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
+            if not scraper._cookie_dict:
+                if not _ask_cookie_fallback(scraper, "CDP could not extract valid cookies."):
+                    return None
+        except Exception as e:
+            if not _ask_cookie_fallback(scraper, f"CDP cookie extraction failed: {e}"):
+                return None
+    elif info["use_browser_cookies"] and not scraper._cookie_dict:
+        if not _ask_cookie_fallback(
+                scraper, "Could not read valid cookies from Chrome disk (not logged in or browser_cookie3 unavailable)."):
+            return None
+    elif info["cookies_file"] and not scraper._cookie_dict:
+        if not _ask_cookie_fallback(scraper, "Could not read valid cookies from the specified file."):
+            return None
+
+    return scraper
+
+
+def _ask_priority():
+    """Ask download priority (PDF-first recommended). Returns 'pdf' | 'table' | 'pdf-only'."""
+    print("\n[Download Priority]")
+    print("  Our recommended priority: PDF first; if PDF fails/no access, keep the info table (CSV/XLSX/JSON) as fallback.")
+    print("    1. Accept recommendation — PDF first, fall back to info table  [default]")
+    print("    2. Info table only (skip PDF download)")
+    print("    3. My own priority (please describe)")
+    try:
+        prio_choice = input("  Choose [1/2/3, default 1]: ").strip() or "1"
+    except EOFError:
+        return "pdf"
+    if prio_choice == "2":
+        return "table"
+    if prio_choice == "3":
+        while True:
+            try:
+                own = input("  Describe your priority (e.g. CSV only / PDF only / table first then PDF): ").strip()
+            except EOFError:
+                return "pdf"
+            low = own.lower().replace(" ", "")
+            if any(k in low for k in ("csvonly", "tableonly", "onlycsv", "onlytable",
+                                      "no pdf", "nopdf", "only csv", "only table",
+                                      "仅csv", "只要表格", "不要pdf")):
+                return "table"
+            if any(k in low for k in ("pdfonly", "onlypdf", "no table", "notable",
+                                      "no csv", "nocsv", "only pdf",
+                                      "仅pdf", "只要pdf", "不要表格")):
+                return "pdf-only"
+            if any(k in low for k in ("table first", "tablefirst", "csv first", "csvfirst",
+                                      "先表格", "先csv", "表格优先")):
+                return "pdf"
+            print("  Unrecognized priority. Please try again (e.g. CSV only / PDF only / table first then PDF)")
+
+
+def _ask_format():
+    """Ask info table format. Returns 'xlsx' | 'csv' | 'json' | 'all'."""
+    print("\n[Info Table Format]")
+    print("    1. xlsx (Excel, default)")
+    print("    2. csv")
+    print("    3. json")
+    print("    4. all (save xlsx + csv + json)")
+    try:
+        raw = input("  Choose [1-4, default 1] (or type the format name): ").strip().lower() or "1"
+    except EOFError:
+        return "xlsx"
+    mapping = {"1": "xlsx", "2": "csv", "3": "json", "4": "all"}
+    if raw in mapping:
+        return mapping[raw]
+    if raw in ("xlsx", "csv", "json", "all"):
+        return raw
+    return "xlsx"
+
+
+def _ask_output_dir():
+    """Ask download location (default = launch cwd; user-specified has highest priority)."""
+    default_out = os.getcwd()
+    print("\n[Download Location (Output Directory)]")
+    print(f"  Default (launch directory): {default_out}")
+    try:
+        raw = input("  Enter download directory (press Enter for default): ").strip()
+    except EOFError:
+        return default_out
+    return os.path.abspath(raw) if raw else default_out
+
+
+def _default_base_name(mode, query, journal):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    parts = [mode]
+    if query:   parts.append(query.replace(" ", "_")[:20])
+    if journal: parts.append(journal.replace(" ", "_")[:20])
+    return "_".join(parts) + f"_{timestamp}"
+
+
+def _ask_filename(default_base):
+    """Ask output filename (without extension; default has timestamp)."""
+    print("\n[Output Filename]")
+    print(f"  Default (timestamped): {default_base}")
+    try:
+        raw = input("  Custom filename (without extension; press Enter for default): ").strip()
+    except EOFError:
+        return default_base
+    raw = raw.replace("/", "_").replace("\\", "_").strip()
+    return raw or default_base
+
+
+def interactive_mode():
+    print("=" * 60)
+    print("  ScienceDirect Paper Scraper v2.1")
+    print("=" * 60)
+
+    # ── Network: ask the user first (auto-detection is only a default suggestion) ──
+    _select_network(ask=_ask_network_choice, ask_first=True)
+
+    # ── Login status & cookie source: ask the user first ──────────
+    scraper = _setup_scraper_interactive()
+    if scraper is None:
+        print("\nExited (no scraping performed).")
+        return
 
     # ── Search mode ───────────────────────────────────────────────────────────
     print("\n[Search Mode]")
@@ -2041,54 +2260,18 @@ def interactive_mode():
         print("  3. Are the search keywords correct?")
         return
 
-    # ── Output format ─────────────────────────────────────────────────────────
-    print("\n[Output Format]")
-    fmt_raw = input("  Format: xlsx / csv / json / all [default xlsx]: ").strip().lower()
-    fmt = fmt_raw if fmt_raw in ("xlsx", "csv", "json", "all") else "xlsx"
+    # ── Download priority: ask the user (user priority has highest priority) ──
+    priority = _ask_priority()
 
-    # Output directory default = current working directory
-    _default_out = os.getcwd()
-    print(f"\n[Output Directory]")
-    print(f"  Default: {_default_out}")
-    custom_out = input(f"  Custom path (press Enter for default): ").strip()
-    custom_base = os.path.abspath(custom_out) if custom_out else _default_out
+    # ── Info table format: ask the user ───────────────────────────
+    fmt = _ask_format()
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    parts = [mode]
-    if query:   parts.append(query.replace(" ", "_")[:20])
-    if journal: parts.append(journal.replace(" ", "_")[:20])
-    base = "_".join(parts) + f"_{timestamp}"
+    # ── Download location: ask the user (default = launch cwd) ────
+    custom_base = _ask_output_dir()
+
+    # ── Output filename: ask the user (default timestamped) ───────
+    base = _ask_filename(_default_base_name(mode, query, journal))
     output_dir = os.path.join(custom_base, base)
-
-    # ── Download priority: recommended PDF-first, but the user decides ──
-    print("\n[Download Priority]")
-    print("  Our recommended priority: PDF first; if PDF fails/no access, keep the info table (CSV/XLSX/JSON) as fallback.")
-    print("    1. Accept recommendation — PDF first, fall back to info table  [default]")
-    print("    2. Info table only (skip PDF download)")
-    print("    3. My own priority (please describe)")
-    prio_choice = input("  Choose [1/2/3, default 1]: ").strip() or "1"
-    priority = "pdf"  # pdf = recommended (PDF first + table fallback) | table | pdf-only
-    if prio_choice == "2":
-        priority = "table"
-    elif prio_choice == "3":
-        while True:
-            own = input("  Describe your priority (e.g. CSV only / PDF only / table first then PDF): ").strip()
-            low = own.lower().replace(" ", "")
-            if any(k in low for k in ("csvonly", "tableonly", "onlycsv", "onlytable",
-                                      "no pdf", "nopdf", "csv only", "table only",
-                                      "仅csv", "只要表格", "不要pdf")):
-                priority = "table"
-                break
-            if any(k in low for k in ("pdfonly", "onlypdf", "no table", "notable",
-                                      "no csv", "nocsv", "pdf only",
-                                      "仅pdf", "只要pdf", "不要表格")):
-                priority = "pdf-only"
-                break
-            if any(k in low for k in ("table first", "tablefirst", "csv first", "csvfirst",
-                                      "先表格", "先csv", "表格优先")):
-                priority = "pdf"
-                break
-            print("  Unrecognized priority. Please try again (e.g. CSV only / PDF only / table first then PDF)")
 
     # ── Save info table (per priority) ────────────────────────────────────────
     saved_paths = []
@@ -2137,7 +2320,8 @@ Fallback strategy:
   Search:  curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when JS Challenge blocks)
   PDF:     Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
   Output:  launch directory (default) → --output custom path (user-specified has highest priority)
-  Network: auto-detect VPN/proxy (preferred) → ask user if undetected → domestic direct
+  Network: interactive terminal asks the user first (auto-detect is only a default suggestion);
+           non-interactive auto-detects VPN/proxy (preferred) → domestic direct
         """,
     )
     parser.add_argument("--interactive", action="store_true", help="Launch interactive wizard")
@@ -2153,9 +2337,10 @@ Fallback strategy:
     parser.add_argument("-j", "--journal", help="Journal name")
     parser.add_argument("-a", "--author",  help="Author name")
     parser.add_argument("--issn",          help="Journal ISSN")
-    parser.add_argument("-n", "--count",   type=int, default=50, help="Max papers to fetch (default 50)")
+    parser.add_argument("-n", "--count",   type=int, default=None, help="Max papers to fetch (default 50)")
     parser.add_argument("--date",          help="Year range, e.g. 2020-2024")
-    parser.add_argument("--sort",          choices=["relevance", "date"], default="relevance")
+    parser.add_argument("--sort",          choices=["relevance", "date"], default=None,
+                        help="Sort: relevance (default) / date")
     parser.add_argument("--type",  dest="article_type",
                         choices=["FLA", "REV", "SCO", "EDB", "ERR", "COR"],
                         help="Article type: FLA=Full Article / REV=Review / SCO=Short Comm.")
@@ -2163,10 +2348,11 @@ Fallback strategy:
     parser.add_argument("--browser-cookies", dest="browser_cookies", action="store_true",
                         help="Auto-read cookies from local Chrome")
     parser.add_argument("--cookies",       help="Path to a cookie JSON file")
-    parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default="xlsx")
+    parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default=None,
+                        help="Info table format: xlsx (default) / csv / json / all")
     parser.add_argument("--download-pdfs", action="store_true",
                         help="Download PDFs (equivalent to --priority pdf)")
-    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default="pdf",
+    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default=None,
                         help="Download priority: pdf=PDF first (fallback to info table, default) / table=info table only / pdf-only=PDF only without info table")
     parser.add_argument("--proxy",         help="VPN/proxy URL (e.g. http://127.0.0.1:7897), takes precedence over auto-detect")
     parser.add_argument("--network",       choices=["vpn", "direct"],
@@ -2184,42 +2370,33 @@ def main():
         interactive_mode()
         return
 
+    interactive_env = _is_interactive_stdin()
+
     if args.login_only and args.mode:
         print("Note: --login-only ignores search parameters and only opens Chrome for login.")
     if args.login_only and not args.open_browser_login:
         args.open_browser_login = True
 
     if not args.mode and not args.login_only:
-        parser.print_help()
+        if interactive_env:
+            # Interactive terminal without mode → full wizard (asks the user about everything)
+            interactive_mode()
+        else:
+            parser.print_help()
         return
 
-    # ── Network detection: VPN/proxy first → ask user → domestic direct ──
-    _select_network(ask=_ask_network_choice, cli_proxy=args.proxy,
-                    cli_network=args.network)
+    # ── Network: interactive terminal asks user first; non-interactive auto-detects VPN/proxy ──
+    if args.proxy or args.network:
+        _select_network(cli_proxy=args.proxy, cli_network=args.network)
+    elif interactive_env:
+        _select_network(ask=_ask_network_choice, ask_first=True)
+    else:
+        _select_network()
 
-    # ── Cookie: browser_cookie3 preferred → CDP fallback ────────────
-    scraper = ScienceDirectScraper(
-        cookies_file=args.cookies,
-        use_browser_cookies=args.browser_cookies
-    )
-
-    if not scraper._cookie_dict and args.browser_cookies:
-        if HAS_BROWSER_COOKIE3:
-            print("  ⚠️  No valid cookies from browser_cookie3; trying CDP extraction…")
-        else:
-            print("  ⚠️  browser_cookie3 not installed; trying CDP extraction…")
-        try:
-            _, needs_login = scraper._ensure_cookies_with_cdp()
-            if scraper._cookie_dict:
-                print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
-            else:
-                print("  ⚠️  CDP could not extract cookies; verify Chrome is logged in to your institution")
-            if needs_login:
-                print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
-        except Exception as e:
-            print(f"  ⚠️  CDP cookie extraction failed: {e}")
-
+    # ── Login status / cookie source ────────────────────────────────
+    scraper = None
     if args.open_browser_login:
+        scraper = ScienceDirectScraper(cookies_file=args.cookies)
         ok = scraper.open_chrome_for_login(keep_page_open=True)
         if not ok:
             return
@@ -2228,49 +2405,170 @@ def main():
             print("Now run your actual scrape command, e.g.:")
             print('python sd_scraper_en.py -m keyword -q "machine learning" -n 20 --browser-cookies --format xlsx --download-pdfs')
             return
+        # After login, extract cookies (incl. session) from the debug Chrome
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+            else:
+                print("  ⚠️  CDP could not extract cookies; will try to continue")
+            if needs_login:
+                print("  ⚠️  No institutional access detected in Chrome")
+        except Exception as e:
+            print(f"  ⚠️  CDP cookie extraction failed: {e}")
+    elif args.cookies or args.browser_cookies:
+        scraper = ScienceDirectScraper(
+            cookies_file=args.cookies,
+            use_browser_cookies=args.browser_cookies,
+        )
+        if not scraper._cookie_dict and args.browser_cookies:
+            if interactive_env:
+                if not _ask_cookie_fallback(scraper, "Could not read valid cookies."):
+                    return
+            else:
+                # Non-interactive (Claude etc.): most convenient way → auto CDP extraction
+                if HAS_BROWSER_COOKIE3:
+                    print("  ⚠️  No valid cookies from browser_cookie3; trying CDP extraction…")
+                else:
+                    print("  ⚠️  browser_cookie3 not installed; trying CDP extraction…")
+                try:
+                    _, needs_login = scraper._ensure_cookies_with_cdp()
+                    if scraper._cookie_dict:
+                        print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+                    else:
+                        print("  ⚠️  CDP could not extract cookies; verify Chrome is logged in to your institution")
+                    if needs_login:
+                        print("  ⚠️  No institutional access detected in Chrome; please log in via Chrome first")
+                except Exception as e:
+                    print(f"  ⚠️  CDP cookie extraction failed: {e}")
+    elif interactive_env:
+        scraper = _setup_scraper_interactive()
+        if scraper is None:
+            print("\nExited (no scraping performed).")
+            return
+    else:
+        # Non-interactive (Claude etc.): most convenient way → auto browser_cookie3, then CDP if empty
+        scraper = ScienceDirectScraper(use_browser_cookies=HAS_BROWSER_COOKIE3)
+        if not scraper._cookie_dict:
+            print("  ⚠️  No valid cookies from Chrome disk; trying CDP extraction…")
+            try:
+                _, needs_login = scraper._ensure_cookies_with_cdp()
+                if scraper._cookie_dict:
+                    print(f"  ✓ Extracted {len(scraper._cookie_dict)} cookie(s) via CDP (incl. session)")
+                else:
+                    print("  ⚠️  CDP could not extract cookies; continuing without cookies")
+                if needs_login:
+                    print("  ⚠️  No institutional access detected in Chrome")
+            except Exception as e:
+                print(f"  ⚠️  CDP cookie extraction failed: {e}")
+
+    # ── Search parameters: missing ones are asked first in an interactive terminal ──
+    query = args.query
+    journal = args.journal
+    author = args.author
+    issn = args.issn
+
+    def _need(value, prompt, flag):
+        if value:
+            return value
+        if interactive_env:
+            try:
+                v = input(f"  {prompt}: ").strip()
+            except EOFError:
+                v = ""
+            return v or None
+        print(f"Error: {flag} is required")
+        return None
+
+    if args.mode == "keyword":
+        query = _need(query, "Search keywords (e.g. machine learning)", "-q")
+        if not query:
+            return
+    elif args.mode == "journal":
+        journal = _need(journal, "Journal name (e.g. Energy)", "-j")
+        if not journal:
+            return
+    elif args.mode == "journal_keyword":
+        journal = _need(journal, "Journal name (e.g. Energy)", "-j")
+        query = _need(query, "Search keywords (e.g. solar cell)", "-q")
+        if not journal or not query:
+            return
+    elif args.mode == "author":
+        author = _need(author, "Author name (e.g. Zhang Wei)", "-a")
+        if not author:
+            return
+    elif args.mode == "issn":
+        issn = _need(issn, "Journal ISSN (e.g. 0360-5442)", "--issn")
+        if not issn:
+            return
+
+    if args.count is not None:
+        count = args.count
+    elif interactive_env:
+        count = _input_int("  Max papers to fetch", 50)
+    else:
+        count = 50
+
+    if args.sort:
+        sort_by = args.sort
+    elif interactive_env:
+        try:
+            sort_raw = input("  Sort by: relevance / date [default relevance]: ").strip()
+        except EOFError:
+            sort_raw = ""
+        sort_by = sort_raw if sort_raw in ("relevance", "date") else "relevance"
+    else:
+        sort_by = "relevance"
+
+    date_range = args.date
+    if date_range is None and interactive_env:
+        try:
+            date_range = _input_optional("  Year range (e.g. 2020-2024)")
+        except EOFError:
+            date_range = None
+
+    article_type = args.article_type
+    if article_type is None and interactive_env:
+        print("  Article type: FLA=Full Article  REV=Review  SCO=Short Comm.  (blank=all)")
+        try:
+            article_type = _input_optional("  Article type")
+        except EOFError:
+            article_type = None
+
+    open_access_only = args.open_access
 
     # ── Search phase: TLS first → CDP fallback ─────────────────────
     print("[Search] TLS fingerprint preferred, auto-fallback to CDP...")
     results = []
     if args.mode == "keyword":
-        if not args.query:
-            print("Error: keyword mode requires -q"); return
         results = scraper.search_by_keyword(
-            args.query, args.count, args.sort, args.date, args.article_type)
+            query, count, sort_by, date_range, article_type)
     elif args.mode == "journal":
-        if not args.journal:
-            print("Error: journal mode requires -j"); return
         results = scraper.search_by_journal(
-            args.journal, args.count, args.sort, args.date)
+            journal, count, sort_by, date_range)
     elif args.mode == "journal_keyword":
-        if not args.journal or not args.query:
-            print("Error: journal_keyword mode requires -j and -q"); return
         results = scraper.search_by_journal_keyword(
-            args.journal, args.query, args.count, args.sort, args.date)
+            journal, query, count, sort_by, date_range)
     elif args.mode == "author":
-        if not args.author:
-            print("Error: author mode requires -a"); return
-        results = scraper.search_by_author(args.author, args.count, args.sort)
+        results = scraper.search_by_author(author, count, sort_by)
     elif args.mode == "issn":
-        if not args.issn:
-            print("Error: issn mode requires --issn"); return
         results = scraper.search_by_issn(
-            args.issn, args.count, args.sort, args.date)
+            issn, count, sort_by, date_range)
     elif args.mode == "advanced":
         results = scraper.search_advanced(
-            query=args.query, journal=args.journal, author=args.author,
-            issn=args.issn, date_range=args.date, article_type=args.article_type,
-            open_access_only=args.open_access,
-            count=args.count, sort_by=args.sort)
+            query=query, journal=journal, author=author,
+            issn=issn, date_range=date_range, article_type=article_type,
+            open_access_only=open_access_only,
+            count=count, sort_by=sort_by)
 
     # TLS failed → CDP fallback
     if not results:
         print("  ⚠️  TLS fingerprint search returned 0 results (likely blocked by Cloudflare JS Challenge)")
         print("  Auto-fallback to CDP search (real Chrome window)…")
         if HAS_CDP and _ensure_chrome_for_cdp():
-            search_term = args.query or args.journal or "all"
+            search_term = query or journal or "all"
             try:
-                results = cdp_search(search_term, args.count)
+                results = cdp_search(search_term, count)
                 if results:
                     print(f"  ✓ CDP search succeeded, got {len(results)} papers")
             except Exception as e:
@@ -2285,25 +2583,43 @@ def main():
         print("  3. Are the search keywords correct?")
         return
 
-    # ── Output dir: user-specified > current working directory ────
-    output_dir = os.path.abspath(args.output) if args.output else os.getcwd()
+    # ── Download priority: explicit arg → use; interactive → ask; non-interactive → default ──
+    if args.priority is not None:
+        priority = args.priority
+    elif interactive_env:
+        priority = _ask_priority()
+    else:
+        priority = "pdf"
 
+    # ── Info table format: explicit arg → use; interactive → ask; non-interactive → xlsx ──
+    if args.format is not None:
+        fmt = args.format
+    elif interactive_env:
+        fmt = _ask_format()
+    else:
+        fmt = "xlsx"
+
+    # ── Download location: --output highest priority; interactive → ask; non-interactive → cwd ──
+    if args.output:
+        output_dir = os.path.abspath(args.output)
+    elif interactive_env:
+        output_dir = _ask_output_dir()
+    else:
+        output_dir = os.getcwd()
+
+    # ── Output filename: explicit arg → use; interactive → ask; non-interactive → timestamp default ──
+    default_base = _default_base_name(args.mode, query, journal)
     if args.filename:
         base = args.filename
+    elif interactive_env:
+        base = _ask_filename(default_base)
     else:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        parts = [args.mode]
-        if args.query:   parts.append(args.query.replace(" ", "_")[:20])
-        if args.journal: parts.append(args.journal.replace(" ", "_")[:20])
-        base = "_".join(parts) + f"_{timestamp}"
-
-    # ── Download priority: --priority (user-specified) wins; default PDF-first ──
-    priority = args.priority
+        base = default_base
 
     # ── Save info table (per priority) ─────────────────────────────
     saved_paths = []
     if priority != "pdf-only":
-        saved_paths = _save_results_always(scraper, results, base, output_dir, args.format)
+        saved_paths = _save_results_always(scraper, results, base, output_dir, fmt)
     else:
         print("\n[Info table] Per priority (PDF only): info table will NOT be saved")
 

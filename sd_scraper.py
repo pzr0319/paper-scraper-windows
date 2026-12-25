@@ -7,7 +7,8 @@
   PDF:   Chrome下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
          → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
   输出:  启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
-  网络:  自动检测 VPN/代理（优先）→ 检测不到时询问使用者 → 国内直连
+  网络:  交互终端先询问使用者（自动检测仅作默认建议）；非交互自动检测 VPN/代理（优先）→ 国内直连
+  询问:  交互模式逐项询问登录状态/Cookie来源/网络/搜索条件/下载优先级/格式/下载位置/文件名
 
 用法:
     python sd_scraper.py                                    # 交互式向导
@@ -82,14 +83,23 @@ except ImportError:
 _NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vpn-tun"|"direct"}
 
 
-def _select_network(ask=None, cli_proxy=None, cli_network=None):
+def _is_interactive_stdin():
+    """判断是否处于可交互终端（TTY）。Claude 等非交互环境返回 False。"""
+    try:
+        return sys.stdin is not None and sys.stdin.isatty()
+    except Exception:
+        return False
+
+
+def _select_network(ask=None, cli_proxy=None, cli_network=None, ask_first=False):
     """确定本次运行使用的网络方式并缓存。
 
     优先级：
-      1. 命令行/调用方显式指定（--proxy / --network / 交互输入）
-      2. 自动检测到的 VPN/代理接口（VPN 优先）
-      3. 未检测到 → 主动询问使用者（ask 为询问函数，返回 ("proxy", url)|("vpn-tun", None)|("direct", None)）
-      4. 实在没有 → 国内直连
+      1. 命令行显式指定（--proxy / --network）—— 使用者已回答
+      2. 交互环境（ask_first=True）→ 先询问使用者（自动检测结果只作为默认建议）
+      3. 非交互环境 → 自动检测到的 VPN/代理接口（VPN 优先，最方便完成任务）
+      4. 未检测到且可询问 → 询问使用者
+      5. 实在没有 → 国内直连
     返回 {"proxy", "label", "mode"}。
     """
     if _NETWORK_SELECTION:
@@ -97,36 +107,42 @@ def _select_network(ask=None, cli_proxy=None, cli_network=None):
 
     proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
 
+    def _from_choice(choice):
+        if choice[0] == "proxy" and choice[1]:
+            p = choice[1].strip()
+            if "://" not in p:
+                p = "http://" + p
+            return {"proxy": p, "mode": "proxy",
+                    "label": f"VPN/代理网络 — 通过 {p}（来源: 使用者确认）"}
+        if choice[0] == "vpn-tun":
+            return {"proxy": None, "mode": "vpn-tun",
+                    "label": "VPN 虚拟网卡模式 — 使用者确认"}
+        return {"proxy": None, "mode": "direct",
+                "label": "国内网络直连 — 使用者确认使用国内网络"}
+
     if cli_proxy:
-        proxy = cli_proxy.strip()
-        if "://" not in proxy:
-            proxy = "http://" + proxy
-        result = {"proxy": proxy, "mode": "proxy",
-                  "label": f"使用者指定 VPN/代理 — 通过 {proxy}"}
+        p = cli_proxy.strip()
+        if "://" not in p:
+            p = "http://" + p
+        result = {"proxy": p, "mode": "proxy",
+                  "label": f"使用者指定 VPN/代理 — 通过 {p}"}
     elif cli_network == "direct":
         result = {"proxy": None, "mode": "direct",
                   "label": "国内网络直连 — 使用者指定不使用代理"}
-    elif cli_network == "vpn" and not proxy:
-        result = {"proxy": None, "mode": "vpn-tun",
-                  "label": "VPN 模式 — 使用者指定（未检测到 HTTP 代理地址，按系统 VPN 路由）"}
+    elif cli_network == "vpn":
+        if proxy:
+            result = {"proxy": proxy, "mode": "proxy", "label": label}
+        else:
+            result = {"proxy": None, "mode": "vpn-tun",
+                      "label": "VPN 模式 — 使用者指定（未检测到 HTTP 代理地址，按系统 VPN 路由）"}
+    elif ask is not None and ask_first:
+        result = _from_choice(ask())
     elif proxy:
         result = {"proxy": proxy, "mode": "proxy", "label": label}
     elif vpn_adapter:
         result = {"proxy": None, "mode": "vpn-tun", "label": label}
     elif ask is not None:
-        choice = ask()
-        if choice[0] == "proxy" and choice[1]:
-            p = choice[1].strip()
-            if "://" not in p:
-                p = "http://" + p
-            result = {"proxy": p, "mode": "proxy",
-                      "label": f"VPN/代理网络 — 通过 {p}（来源: 使用者提供）"}
-        elif choice[0] == "vpn-tun":
-            result = {"proxy": None, "mode": "vpn-tun",
-                      "label": "VPN 虚拟网卡模式 — 使用者确认（未检测到 HTTP 代理地址）"}
-        else:
-            result = {"proxy": None, "mode": "direct",
-                      "label": "国内网络直连 — 未检测到代理/VPN 网卡，且使用者确认使用国内网络"}
+        result = _from_choice(ask())
     else:
         result = {"proxy": None, "mode": "direct",
                   "label": "国内网络直连 — 未检测到 HTTP 代理或 VPN 虚拟网卡"}
@@ -144,25 +160,66 @@ def _network_proxy():
 
 
 def _ask_network_choice():
-    """未检测到 VPN/代理接口时，主动询问使用者使用哪种网络。"""
-    print("\n[网络检测] 未自动检测到 VPN/代理接口（无代理环境变量、系统代理或 VPN 虚拟网卡）。")
-    print("  请确认您的网络环境:")
-    print("    1. 使用 VPN/代理（可选：输入代理地址如 http://127.0.0.1:7897；直接回车 = TUN 模式）")
-    print("    2. 国内网络直连")
+    """主动询问使用者使用的网络方式（自动检测结果只作为默认建议）。"""
+    proxy, label, vpn_adapter = _detect_network_mode(verbose=False)
+    print("\n【网络环境】")
     try:
-        raw = input("  请选择 [1/2，默认 2]: ").strip()
-    except EOFError:
-        print("  （非交互环境，按国内网络直连继续；如需 VPN 请加 --proxy 地址 或 --network vpn）")
+        if proxy:
+            print(f"  自动检测到：{label}")
+            print("  请确认使用的网络方式：")
+            print(f"    1. 使用检测到的 VPN/代理 {proxy}（默认）")
+            print("    2. 使用其它 VPN/代理（输入代理地址）")
+            print("    3. VPN TUN 虚拟网卡模式（无需代理地址）")
+            print("    4. 国内网络直连")
+            raw = input("  请选择 [1-4，默认 1]: ").strip() or "1"
+            if raw == "2":
+                try:
+                    addr = input("  代理地址（如 http://127.0.0.1:7897）: ").strip()
+                except EOFError:
+                    addr = ""
+                return ("proxy", addr) if addr else ("proxy", proxy)
+            if raw == "3":
+                return ("vpn-tun", None)
+            if raw == "4":
+                return ("direct", None)
+            return ("proxy", proxy)
+        if vpn_adapter:
+            print(f"  自动检测到：{label}")
+            print("  请确认使用的网络方式：")
+            print("    1. 使用检测到的 VPN 虚拟网卡（默认）")
+            print("    2. 使用其它 VPN/代理（输入代理地址）")
+            print("    3. 国内网络直连")
+            raw = input("  请选择 [1-3，默认 1]: ").strip() or "1"
+            if raw == "2":
+                try:
+                    addr = input("  代理地址（如 http://127.0.0.1:7897）: ").strip()
+                except EOFError:
+                    addr = ""
+                return ("proxy", addr) if addr else ("vpn-tun", None)
+            if raw == "3":
+                return ("direct", None)
+            return ("vpn-tun", None)
+        print("  自动检测：未检测到 VPN/代理接口（无代理环境变量、系统代理或 VPN 虚拟网卡）。")
+        print("  请确认您的网络环境：")
+        print("    1. 使用 VPN/代理（输入代理地址，如 http://127.0.0.1:7897）")
+        print("    2. VPN TUN 模式（无代理地址）")
+        print("    3. 国内网络直连（默认）")
+        raw = input("  请选择 [1-3，默认 3]: ").strip() or "3"
+        if raw == "1":
+            try:
+                addr = input("  代理地址（如 http://127.0.0.1:7897）: ").strip()
+            except EOFError:
+                addr = ""
+            return ("proxy", addr) if addr else ("direct", None)
+        if raw == "2":
+            return ("vpn-tun", None)
         return ("direct", None)
-    if raw in ("1", "vpn", "VPN", "代理"):
-        try:
-            addr = input("  代理地址（直接回车表示 TUN 模式）: ").strip()
-        except EOFError:
-            addr = ""
-        if addr:
-            return ("proxy", addr)
-        return ("vpn-tun", None)
-    return ("direct", None)
+    except EOFError:
+        if proxy:
+            return ("proxy", proxy)
+        if vpn_adapter:
+            return ("vpn-tun", None)
+        return ("direct", None)
 
 
 def _proxy_kwargs():
@@ -2280,42 +2337,55 @@ def _input_optional(prompt):
     raw = input(f"{prompt} [留空跳过]: ").strip()
     return raw if raw else None
 
-def interactive_mode():
-    print("=" * 60)
-    print("  ScienceDirect 论文抓取工具 v2.1")
-    print("=" * 60)
 
-    # ── 网络检测：VPN/代理优先 → 询问使用者 → 国内直连 ─────────────
-    _select_network(ask=_ask_network_choice)
+# ── 询问使用者：登录状态 / Cookie 来源 / 下载设置 ───────────────────────────────
 
-    # ── Cookie: browser_cookie3 优先 → CDP 降级 ──────────────────
-    print("\n【机构账号 Cookie — 优先 TLS 指纹，失败降级 CDP】")
-    print("  1. 自动从 Chrome 读取 Cookie（推荐，优先使用 TLS 指纹搜索）")
-    print("  2. 手动指定 cookie 文件")
-    print("  3. 跳过，以游客身份运行")
-    cookie_choice = input("  请选择 [1/2/3，默认 1]: ").strip() or "1"
+def _ask_login_cookie_choice():
+    """交互询问登录状态与 Cookie 来源。返回 dict。"""
+    print("\n【登录状态与 Cookie 来源】")
+    print("  请确认：您是否已在本机 Chrome 中登录机构账号（学校/机构订阅账号）？")
+    print("    1. 已登录 —— 自动读取 Cookie（browser_cookie3 磁盘优先，推荐）")
+    print("    2. 已登录 —— 通过 CDP 从真实 Chrome 提取（含 session cookie）")
+    print("    3. 使用手动导出的 Cookie JSON 文件")
+    print("    4. 尚未登录 —— 先打开 Chrome 登录机构账号")
+    print("    5. 未登录，游客身份继续（只能搜索元数据，通常无法下载 PDF）")
+    raw = input("  请选择 [1-5，默认 1]: ").strip() or "1"
+    if raw == "2":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": True, "open_login": False}
+    if raw == "3":
+        path = _input_optional("  Cookie 文件路径（如 cookies.json）")
+        return {"cookies_file": path, "use_browser_cookies": False,
+                "use_cdp_cookies": False, "open_login": False}
+    if raw == "4":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": True, "open_login": True}
+    if raw == "5":
+        return {"cookies_file": None, "use_browser_cookies": False,
+                "use_cdp_cookies": False, "open_login": False}
+    # 1 / 默认：已登录自动读取；browser_cookie3 未安装时提示并走 CDP
+    if HAS_BROWSER_COOKIE3:
+        return {"cookies_file": None, "use_browser_cookies": True,
+                "use_cdp_cookies": False, "open_login": False}
+    print("  （browser_cookie3 未安装，将改用 CDP 从 Chrome 提取 Cookie）")
+    return {"cookies_file": None, "use_browser_cookies": False,
+            "use_cdp_cookies": True, "open_login": False}
 
-    cookies_file = None
-    use_browser_cookies = False
-    use_cdp_cookies = False
-    if cookie_choice == "1":
-        if HAS_BROWSER_COOKIE3:
-            use_browser_cookies = True
-            print("  → 将使用 browser_cookie3 从 Chrome 磁盘读取 Cookie")
-            print("    前提：请先在 Chrome 中通过机构账号登录 ScienceDirect")
-        else:
-            print("  ⚠️  browser_cookie3 未安装，降级到 CDP 方式")
-            print("    将启动 Chrome 调试模式，从真实 Chrome 中提取含 session 的 Cookie")
-            use_cdp_cookies = True
-    elif cookie_choice == "2":
-        cookies_file = _input_optional("  Cookie 文件路径（如 cookies.json）")
 
-    scraper = ScienceDirectScraper(cookies_file=cookies_file, use_browser_cookies=use_browser_cookies)
-
-    # browser_cookie3 不可用（或读取为空）→ 真正通过 CDP 从调试 Chrome 提取 Cookie
-    if use_cdp_cookies or (cookie_choice == "1" and not scraper._cookie_dict):
-        if not use_cdp_cookies:
-            print("  ⚠️  browser_cookie3 未读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
+def _ask_cookie_fallback(scraper, reason):
+    """Cookie 读取失败时（交互）询问使用者下一步，不静默替使用者选择。
+    返回 False 表示使用者选择退出；True 表示继续。"""
+    print(f"\n  ⚠️  {reason}")
+    print("  请选择下一步：")
+    print("    1. 改用 CDP 从 Chrome 提取（含 session cookie，默认）")
+    print("    2. 改用手动 Cookie JSON 文件")
+    print("    3. 以游客身份继续（仅元数据，可能无法下载 PDF）")
+    print("    4. 退出程序（先检查 Chrome 登录状态后再运行）")
+    try:
+        raw = input("  请选择 [1-4，默认 1]: ").strip() or "1"
+    except EOFError:
+        return True
+    if raw == "1":
         try:
             _, needs_login = scraper._ensure_cookies_with_cdp()
             if scraper._cookie_dict:
@@ -2323,14 +2393,158 @@ def interactive_mode():
             else:
                 print("  ⚠️  CDP 未能提取到 Cookie")
             if needs_login:
-                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 中登录机构账号")
+                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 登录机构账号")
         except Exception as e:
             print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
+        return True
+    if raw == "2":
+        path = _input_optional("  Cookie 文件路径（如 cookies.json）")
+        if path:
+            scraper._load_cookies(path)
+        if not scraper._cookie_dict:
+            print("  ⚠️  未能从该文件读取到有效 Cookie，将以无 Cookie 状态继续")
+        return True
+    if raw == "4":
+        return False
+    print("  → 以游客身份继续（仅元数据）")
+    return True
 
-    # 如果仍无 Cookie，提示用户检查登录状态
-    if cookie_choice == "1" and not scraper._cookie_dict:
-        print("  ⚠️  未能读取到有效 Cookie，请确认 Chrome 已登录机构账号")
-        print("  提示：可运行 python extract_cookies_cdp.py 启动 Chrome 并提取 Cookie")
+
+def _setup_scraper_interactive():
+    """交互式完成「登录状态询问 → Cookie 来源 → 创建抓取器 → 读取失败再询问」。
+    返回 ScienceDirectScraper 实例；使用者选择退出时返回 None。"""
+    info = _ask_login_cookie_choice()
+    scraper = ScienceDirectScraper(
+        cookies_file=info["cookies_file"],
+        use_browser_cookies=info["use_browser_cookies"],
+    )
+
+    if info["open_login"]:
+        ok = scraper.open_chrome_for_login(keep_page_open=True)
+        if not ok:
+            return None
+        info["use_cdp_cookies"] = True
+
+    if info["use_cdp_cookies"]:
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+            if needs_login:
+                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 登录机构账号")
+            if not scraper._cookie_dict:
+                if not _ask_cookie_fallback(scraper, "CDP 未能提取到有效 Cookie。"):
+                    return None
+        except Exception as e:
+            if not _ask_cookie_fallback(scraper, f"CDP 提取 Cookie 失败: {e}"):
+                return None
+    elif info["use_browser_cookies"] and not scraper._cookie_dict:
+        if not _ask_cookie_fallback(
+                scraper, "未能从 Chrome 磁盘读取到有效 Cookie（可能未登录或 browser_cookie3 不可用）。"):
+            return None
+    elif info["cookies_file"] and not scraper._cookie_dict:
+        if not _ask_cookie_fallback(scraper, "未能从指定文件读取到有效 Cookie。"):
+            return None
+
+    return scraper
+
+
+def _ask_priority():
+    """询问下载优先级（推荐 PDF 优先）。返回 'pdf' | 'table' | 'pdf-only'。"""
+    print("\n【下载优先级】")
+    print("  我们的推荐优先级：优先下载 PDF；若 PDF 失败/无权限，则保留信息表格（CSV/XLSX/JSON）作为降级。")
+    print("    1. 同意推荐 —— PDF 优先，失败回退信息表格  [默认]")
+    print("    2. 仅生成信息表格（跳过 PDF 下载）")
+    print("    3. 我有自己的优先级（请直接输入说明）")
+    try:
+        prio_choice = input("  请选择 [1/2/3，默认 1]: ").strip() or "1"
+    except EOFError:
+        return "pdf"
+    if prio_choice == "2":
+        return "table"
+    if prio_choice == "3":
+        while True:
+            try:
+                own = input("  请说明您的优先级（如：仅 CSV / 仅 PDF / 先表格后 PDF）: ").strip()
+            except EOFError:
+                return "pdf"
+            low = own.lower().replace(" ", "")
+            if any(k in low for k in ("仅csv", "只要csv", "只要表格", "只要信息表格", "仅信息表格",
+                                      "不要pdf", "不下载pdf", "csvonly", "tableonly")):
+                return "table"
+            if any(k in low for k in ("仅pdf", "只要pdf", "不要表格", "不要csv", "不保存表格",
+                                      "pdfonly", "onlypdf")):
+                return "pdf-only"
+            if any(k in low for k in ("先表格", "先csv", "表格优先", "csv优先", "先保存表格")):
+                return "pdf"
+            print("  未能识别您的优先级，请重新输入（示例：仅 CSV / 仅 PDF / 先表格后 PDF）")
+    return "pdf"
+
+
+def _ask_format():
+    """询问信息表格保存格式。返回 'xlsx' | 'csv' | 'json' | 'all'。"""
+    print("\n【信息表格保存格式】")
+    print("    1. xlsx（Excel，默认）")
+    print("    2. csv")
+    print("    3. json")
+    print("    4. all（xlsx + csv + json 全部保存）")
+    try:
+        raw = input("  请选择 [1-4，默认 1]（也可直接输入格式名）: ").strip().lower() or "1"
+    except EOFError:
+        return "xlsx"
+    mapping = {"1": "xlsx", "2": "csv", "3": "json", "4": "all"}
+    if raw in mapping:
+        return mapping[raw]
+    if raw in ("xlsx", "csv", "json", "all"):
+        return raw
+    return "xlsx"
+
+
+def _ask_output_dir():
+    """询问下载位置（默认 = 启动目录 cwd；使用者指定优先级最高）。"""
+    default_out = os.getcwd()
+    print("\n【下载位置（输出目录）】")
+    print(f"  默认（启动目录）: {default_out}")
+    try:
+        raw = input("  请输入下载目录（直接回车使用默认）: ").strip()
+    except EOFError:
+        return default_out
+    return os.path.abspath(raw) if raw else default_out
+
+
+def _default_base_name(mode, query, journal):
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    parts = [mode]
+    if query:   parts.append(query.replace(" ", "_")[:20])
+    if journal: parts.append(journal.replace(" ", "_")[:20])
+    return "_".join(parts) + f"_{timestamp}"
+
+
+def _ask_filename(default_base):
+    """询问输出文件名（不含扩展名，默认带时间戳）。"""
+    print("\n【输出文件名】")
+    print(f"  默认（带时间戳）: {default_base}")
+    try:
+        raw = input("  自定义文件名（不含扩展名，回车使用默认）: ").strip()
+    except EOFError:
+        return default_base
+    raw = raw.replace("/", "_").replace("\\", "_").strip()
+    return raw or default_base
+
+
+def interactive_mode():
+    print("=" * 60)
+    print("  ScienceDirect 论文抓取工具 v2.1")
+    print("=" * 60)
+
+    # ── 网络：先询问使用者（自动检测仅作默认建议）────────────────
+    _select_network(ask=_ask_network_choice, ask_first=True)
+
+    # ── 登录状态与 Cookie 来源：先询问使用者 ────────────────────
+    scraper = _setup_scraper_interactive()
+    if scraper is None:
+        print("\n已退出（未执行抓取）。")
+        return
 
     # ── 搜索模式 ──────────────────────────────────────────────────
     print("\n【搜索模式】")
@@ -2403,51 +2617,18 @@ def interactive_mode():
         print("  3. 搜索关键词是否正确")
         return
 
-    # ── 保存格式 + 输出目录 ─────────────────────────────────────
-    print("\n【保存格式】")
-    fmt_raw = input("  格式 xlsx/csv/json/all [默认 xlsx]: ").strip().lower()
-    fmt = fmt_raw if fmt_raw in ("xlsx", "csv", "json", "all") else "xlsx"
+    # ── 下载优先级（先询问使用者，使用者优先级最高）──────────────
+    priority = _ask_priority()
 
-    # 输出目录默认 = 启动目录 (cwd)
-    _default_out = os.getcwd()
-    print(f"\n【输出目录】")
-    print(f"  默认输出到当前目录: {_default_out}")
-    custom_out = input(f"  自定义路径（回车使用默认）: ").strip()
-    custom_base = os.path.abspath(custom_out) if custom_out else _default_out
+    # ── 信息表格保存格式（询问）─────────────────────────────────
+    fmt = _ask_format()
 
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    parts = [mode]
-    if query:   parts.append(query.replace(" ", "_")[:20])
-    if journal: parts.append(journal.replace(" ", "_")[:20])
-    base = "_".join(parts) + f"_{timestamp}"
+    # ── 下载位置（默认启动目录 cwd；使用者指定优先级最高）───────
+    custom_base = _ask_output_dir()
+
+    # ── 输出文件名（询问，默认带时间戳）─────────────────────────
+    base = _ask_filename(_default_base_name(mode, query, journal))
     output_dir = os.path.join(custom_base, base)
-
-    # ── 下载优先级：推荐 PDF 优先，但由使用者决定（使用者优先级最高）──
-    print("\n【下载优先级】")
-    print("  我们的推荐优先级：优先下载 PDF；若 PDF 失败/无权限，则保留信息表格（CSV/XLSX/JSON）作为降级。")
-    print("    1. 同意推荐 —— PDF 优先，失败回退信息表格  [默认]")
-    print("    2. 仅生成信息表格（跳过 PDF 下载）")
-    print("    3. 我有自己的优先级（请直接输入说明）")
-    prio_choice = input("  请选择 [1/2/3，默认 1]: ").strip() or "1"
-    priority = "pdf"  # pdf = 推荐(PDF优先+表格兜底) | table = 仅表格 | pdf-only = 仅PDF
-    if prio_choice == "2":
-        priority = "table"
-    elif prio_choice == "3":
-        while True:
-            own = input("  请说明您的优先级（如：仅 CSV / 仅 PDF / 先表格后 PDF）: ").strip()
-            low = own.lower().replace(" ", "")
-            if any(k in low for k in ("仅csv", "只要csv", "只要表格", "只要信息表格", "仅信息表格",
-                                      "不要pdf", "不下载pdf", "csvonly", "tableonly")):
-                priority = "table"
-                break
-            if any(k in low for k in ("仅pdf", "只要pdf", "不要表格", "不要csv", "不保存表格",
-                                      "pdfonly", "onlypdf")):
-                priority = "pdf-only"
-                break
-            if any(k in low for k in ("先表格", "先csv", "表格优先", "csv优先", "先保存表格")):
-                priority = "pdf"
-                break
-            print("  未能识别您的优先级，请重新输入（示例：仅 CSV / 仅 PDF / 先表格后 PDF）")
 
     # ── 保存信息表格（按优先级）─────────────────────────────────
     saved_paths = []
@@ -2497,7 +2678,7 @@ def build_parser():
   PDF:    Chrome 下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
           → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
   输出:   启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
-  网络:   自动检测 VPN/代理（优先）→ 检测不到时询问使用者 → 国内直连
+  网络:   交互终端先询问使用者（自动检测仅作默认建议）；非交互环境自动检测 VPN/代理（优先）→ 国内直连
         """,
     )
     parser.add_argument("--interactive", action="store_true", help="启动交互式向导")
@@ -2513,9 +2694,10 @@ def build_parser():
     parser.add_argument("-j", "--journal", help="期刊名称")
     parser.add_argument("-a", "--author",  help="作者姓名")
     parser.add_argument("--issn",          help="期刊 ISSN")
-    parser.add_argument("-n", "--count",   type=int, default=50, help="最大抓取数量（默认 50）")
+    parser.add_argument("-n", "--count",   type=int, default=None, help="最大抓取数量（默认 50）")
     parser.add_argument("--date",          help="年份范围，如 2020-2024")
-    parser.add_argument("--sort",          choices=["relevance", "date"], default="relevance")
+    parser.add_argument("--sort",          choices=["relevance", "date"], default=None,
+                        help="排序：relevance（默认）/ date")
     parser.add_argument("--type",  dest="article_type",
                         choices=["FLA", "REV", "SCO", "EDB", "ERR", "COR"],
                         help="文章类型: FLA 完整文章 / REV 综述 / SCO 短通讯")
@@ -2523,10 +2705,11 @@ def build_parser():
     parser.add_argument("--browser-cookies", dest="browser_cookies", action="store_true",
                         help="自动从本机 Chrome 读取 cookie")
     parser.add_argument("--cookies",       help="Cookie JSON 文件路径")
-    parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default="xlsx")
+    parser.add_argument("--format",        choices=["xlsx", "csv", "json", "all"], default=None,
+                        help="信息表格保存格式：xlsx（默认）/ csv / json / all")
     parser.add_argument("--download-pdfs", action="store_true",
                         help="下载对应 PDF（等价于 --priority pdf）")
-    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default="pdf",
+    parser.add_argument("--priority", choices=["pdf", "table", "pdf-only"], default=None,
                         help="下载优先级: pdf=PDF优先(失败回退信息表格，默认) / table=仅信息表格 / pdf-only=仅PDF不保存表格")
     parser.add_argument("--proxy",         help="VPN/代理地址（如 http://127.0.0.1:7897），优先级高于自动检测")
     parser.add_argument("--network",       choices=["vpn", "direct"],
@@ -2544,42 +2727,33 @@ def main():
         interactive_mode()
         return
 
+    interactive_env = _is_interactive_stdin()
+
     if args.login_only and args.mode:
         print("提示: --login-only 会忽略搜索参数，只负责打开 Chrome 供你登录。")
     if args.login_only and not args.open_browser_login:
         args.open_browser_login = True
 
     if not args.mode and not args.login_only:
-        parser.print_help()
+        if interactive_env:
+            # 交互终端下未指定模式 → 进入完整交互向导（所有选项都会询问使用者）
+            interactive_mode()
+        else:
+            parser.print_help()
         return
 
-    # ── 网络检测：VPN/代理优先 → 询问使用者 → 国内直连 ─────────
-    _select_network(ask=_ask_network_choice, cli_proxy=args.proxy,
-                    cli_network=args.network)
+    # ── 网络：交互终端先询问使用者（自动检测仅作默认建议）；非交互自动检测 VPN/代理优先 ──
+    if args.proxy or args.network:
+        _select_network(cli_proxy=args.proxy, cli_network=args.network)
+    elif interactive_env:
+        _select_network(ask=_ask_network_choice, ask_first=True)
+    else:
+        _select_network()
 
-    # ── Cookie：browser_cookie3 优先 → CDP 降级 ────────────────
-    scraper = ScienceDirectScraper(
-        cookies_file=args.cookies,
-        use_browser_cookies=args.browser_cookies
-    )
-
-    if not scraper._cookie_dict and args.browser_cookies:
-        if HAS_BROWSER_COOKIE3:
-            print("  ⚠️  未能读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
-        else:
-            print("  ⚠️  browser_cookie3 未安装，尝试通过 CDP 从 Chrome 提取…")
-        try:
-            _, needs_login = scraper._ensure_cookies_with_cdp()
-            if scraper._cookie_dict:
-                print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
-            else:
-                print("  ⚠️  CDP 未能提取到 Cookie，请确认 Chrome 已登录机构账号")
-            if needs_login:
-                print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 登录机构账号")
-        except Exception as e:
-            print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
-
+    # ── 登录状态 / Cookie 来源 ─────────────────────────────────────
+    scraper = None
     if args.open_browser_login:
+        scraper = ScienceDirectScraper(cookies_file=args.cookies)
         ok = scraper.open_chrome_for_login(keep_page_open=True)
         if not ok:
             return
@@ -2588,49 +2762,170 @@ def main():
             print("接下来请直接运行真正的抓取命令，例如：")
             print('python sd_scraper.py -m keyword -q "machine learning" -n 20 --browser-cookies --format xlsx --download-pdfs')
             return
+        # 登录完成后从调试 Chrome 读取含 session 的 Cookie
+        try:
+            _, needs_login = scraper._ensure_cookies_with_cdp()
+            if scraper._cookie_dict:
+                print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+            else:
+                print("  ⚠️  CDP 未能提取到 Cookie，将尝试继续")
+            if needs_login:
+                print("  ⚠️  Chrome 中未检测到机构访问权限")
+        except Exception as e:
+            print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
+    elif args.cookies or args.browser_cookies:
+        scraper = ScienceDirectScraper(
+            cookies_file=args.cookies,
+            use_browser_cookies=args.browser_cookies,
+        )
+        if not scraper._cookie_dict and args.browser_cookies:
+            if interactive_env:
+                if not _ask_cookie_fallback(scraper, "未能读取到有效 Cookie。"):
+                    return
+            else:
+                # 非交互环境（Claude 等）：优先用最方便完成任务的方式 → 自动 CDP 提取
+                if HAS_BROWSER_COOKIE3:
+                    print("  ⚠️  未能读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
+                else:
+                    print("  ⚠️  browser_cookie3 未安装，尝试通过 CDP 从 Chrome 提取…")
+                try:
+                    _, needs_login = scraper._ensure_cookies_with_cdp()
+                    if scraper._cookie_dict:
+                        print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+                    else:
+                        print("  ⚠️  CDP 未能提取到 Cookie，请确认 Chrome 已登录机构账号")
+                    if needs_login:
+                        print("  ⚠️  Chrome 中未检测到机构访问权限，请先在 Chrome 登录机构账号")
+                except Exception as e:
+                    print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
+    elif interactive_env:
+        scraper = _setup_scraper_interactive()
+        if scraper is None:
+            print("\n已退出（未执行抓取）。")
+            return
+    else:
+        # 非交互环境（Claude 等）：最方便完成任务 → 自动 browser_cookie3，读取为空则 CDP 提取
+        scraper = ScienceDirectScraper(use_browser_cookies=HAS_BROWSER_COOKIE3)
+        if not scraper._cookie_dict:
+            print("  ⚠️  未从 Chrome 磁盘读取到有效 Cookie，尝试通过 CDP 从 Chrome 提取…")
+            try:
+                _, needs_login = scraper._ensure_cookies_with_cdp()
+                if scraper._cookie_dict:
+                    print(f"  ✓ 已通过 CDP 提取 {len(scraper._cookie_dict)} 个 Cookie（含 session）")
+                else:
+                    print("  ⚠️  CDP 未能提取到 Cookie，将以无 Cookie 状态继续")
+                if needs_login:
+                    print("  ⚠️  Chrome 中未检测到机构访问权限")
+            except Exception as e:
+                print(f"  ⚠️  CDP 提取 Cookie 失败: {e}")
+
+    # ── 搜索参数：交互终端下缺的参数先询问使用者；非交互用参数/默认值 ──
+    query = args.query
+    journal = args.journal
+    author = args.author
+    issn = args.issn
+
+    def _need(value, prompt, flag):
+        if value:
+            return value
+        if interactive_env:
+            try:
+                v = input(f"  {prompt}: ").strip()
+            except EOFError:
+                v = ""
+            return v or None
+        print(f"错误: 需要 {flag}")
+        return None
+
+    if args.mode == "keyword":
+        query = _need(query, "搜索关键词（如 machine learning）", "-q 参数")
+        if not query:
+            return
+    elif args.mode == "journal":
+        journal = _need(journal, "期刊名称（如 Energy）", "-j 参数")
+        if not journal:
+            return
+    elif args.mode == "journal_keyword":
+        journal = _need(journal, "期刊名称（如 Energy）", "-j 参数")
+        query = _need(query, "搜索关键词（如 solar cell）", "-q 参数")
+        if not journal or not query:
+            return
+    elif args.mode == "author":
+        author = _need(author, "作者姓名（如 Zhang Wei）", "-a 参数")
+        if not author:
+            return
+    elif args.mode == "issn":
+        issn = _need(issn, "期刊 ISSN（如 0360-5442）", "--issn 参数")
+        if not issn:
+            return
+
+    if args.count is not None:
+        count = args.count
+    elif interactive_env:
+        count = _input_int("  最大抓取数量", 50)
+    else:
+        count = 50
+
+    if args.sort:
+        sort_by = args.sort
+    elif interactive_env:
+        try:
+            sort_raw = input("  排序方式 relevance/date [默认 relevance]: ").strip()
+        except EOFError:
+            sort_raw = ""
+        sort_by = sort_raw if sort_raw in ("relevance", "date") else "relevance"
+    else:
+        sort_by = "relevance"
+
+    date_range = args.date
+    if date_range is None and interactive_env:
+        try:
+            date_range = _input_optional("  年份范围（如 2020-2024）")
+        except EOFError:
+            date_range = None
+
+    article_type = args.article_type
+    if article_type is None and interactive_env:
+        print("  文章类型: FLA=完整文章  REV=综述  SCO=短通讯  留空=全部")
+        try:
+            article_type = _input_optional("  文章类型")
+        except EOFError:
+            article_type = None
+
+    open_access_only = args.open_access
 
     # ── 搜索阶段：TLS 优先 → CDP 降级 ────────────────────────────
     print("[搜索] 优先 TLS 指纹，被拦截则自动降级 CDP...")
     results = []
     if args.mode == "keyword":
-        if not args.query:
-            print("错误: keyword 模式需要 -q 参数"); return
         results = scraper.search_by_keyword(
-            args.query, args.count, args.sort, args.date, args.article_type)
+            query, count, sort_by, date_range, article_type)
     elif args.mode == "journal":
-        if not args.journal:
-            print("错误: journal 模式需要 -j 参数"); return
         results = scraper.search_by_journal(
-            args.journal, args.count, args.sort, args.date)
+            journal, count, sort_by, date_range)
     elif args.mode == "journal_keyword":
-        if not args.journal or not args.query:
-            print("错误: journal_keyword 模式需要 -j 和 -q 参数"); return
         results = scraper.search_by_journal_keyword(
-            args.journal, args.query, args.count, args.sort, args.date)
+            journal, query, count, sort_by, date_range)
     elif args.mode == "author":
-        if not args.author:
-            print("错误: author 模式需要 -a 参数"); return
-        results = scraper.search_by_author(args.author, args.count, args.sort)
+        results = scraper.search_by_author(author, count, sort_by)
     elif args.mode == "issn":
-        if not args.issn:
-            print("错误: issn 模式需要 --issn 参数"); return
         results = scraper.search_by_issn(
-            args.issn, args.count, args.sort, args.date)
+            issn, count, sort_by, date_range)
     elif args.mode == "advanced":
         results = scraper.search_advanced(
-            query=args.query, journal=args.journal, author=args.author,
-            issn=args.issn, date_range=args.date, article_type=args.article_type,
-            open_access_only=args.open_access,
-            count=args.count, sort_by=args.sort)
+            query=query, journal=journal, author=author,
+            issn=issn, date_range=date_range, article_type=article_type,
+            open_access_only=open_access_only,
+            count=count, sort_by=sort_by)
 
     # TLS 失败 → CDP 降级
     if not results:
         print("  ⚠️  TLS 指纹搜索返回 0 条结果（可能被 Cloudflare JS Challenge 拦截）")
         print("  自动降级到 CDP 搜索（使用真实 Chrome 窗口）…")
         if HAS_CDP and _ensure_chrome_for_cdp():
-            search_term = args.query or args.journal or "all"
+            search_term = query or journal or "all"
             try:
-                results = cdp_search(search_term, args.count)
+                results = cdp_search(search_term, count)
                 if results:
                     print(f"  ✓ CDP 搜索成功，获取 {len(results)} 条")
             except Exception as e:
@@ -2645,25 +2940,43 @@ def main():
         print("  3. 搜索关键词是否正确")
         return
 
-    # ── 输出目录：用户指定 > 启动目录(cwd) ──────────────────────
-    output_dir = os.path.abspath(args.output) if args.output else os.getcwd()
+    # ── 下载优先级：参数已指定 → 直接用；交互终端 → 询问；非交互 → 默认推荐 ──
+    if args.priority is not None:
+        priority = args.priority
+    elif interactive_env:
+        priority = _ask_priority()
+    else:
+        priority = "pdf"
 
+    # ── 信息表格保存格式：参数已指定 → 直接用；交互终端 → 询问；非交互 → xlsx ──
+    if args.format is not None:
+        fmt = args.format
+    elif interactive_env:
+        fmt = _ask_format()
+    else:
+        fmt = "xlsx"
+
+    # ── 下载位置：--output 最高优先；交互终端 → 询问；非交互 → 启动目录 cwd ──
+    if args.output:
+        output_dir = os.path.abspath(args.output)
+    elif interactive_env:
+        output_dir = _ask_output_dir()
+    else:
+        output_dir = os.getcwd()
+
+    # ── 输出文件名：参数已指定 → 直接用；交互终端 → 询问；非交互 → 时间戳默认 ──
+    default_base = _default_base_name(args.mode, query, journal)
     if args.filename:
         base = args.filename
+    elif interactive_env:
+        base = _ask_filename(default_base)
     else:
-        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        parts = [args.mode]
-        if args.query:   parts.append(args.query.replace(" ", "_")[:20])
-        if args.journal: parts.append(args.journal.replace(" ", "_")[:20])
-        base = "_".join(parts) + f"_{timestamp}"
-
-    # ── 下载优先级：--priority（使用者指定）优先，默认推荐 PDF 优先 ──
-    priority = args.priority
+        base = default_base
 
     # ── 保存信息表格（按优先级）─────────────────────────────────
     saved_paths = []
     if priority != "pdf-only":
-        saved_paths = _save_results_always(scraper, results, base, output_dir, args.format)
+        saved_paths = _save_results_always(scraper, results, base, output_dir, fmt)
     else:
         print("\n[信息表格] 按优先级（仅 PDF）：不保存信息表格")
 

@@ -42,15 +42,38 @@ Files ending in `_en.py` are full English-interface versions; the others are Chi
 
 | Stage | Preferred | Fallback / Next Step | Trigger |
 |-------|-----------|----------------------|---------|
-| **Cookie** | `browser_cookie3` reads Chrome cookies from disk | CDP real Chrome extraction (incl. session cookies) → manual cookie file / guest | `browser_cookie3` not installed or returns empty |
+| **Cookie** | `browser_cookie3` reads Chrome cookies from disk | CDP real Chrome extraction (incl. session cookies) → manual cookie file / guest | `browser_cookie3` not installed or returns empty (interactive mode asks the user for the next step) |
 | **Search** | `curl_cffi` TLS fingerprint emulation | CDP real Chrome window (bypasses Cloudflare JS Challenge) | Search returns 0 results |
 | **PDF Download** | ① `download_pdfs_via_chrome` (Strategy A `pdf_url` direct first) | ② `download_pdfs` → ③ CDP `printToPDF` → ④ DevTools capture → info table fallback if all fail | Previous method got 0 successes or raised an exception |
 | **Response Status** | Classify by HTTP status / headers / body | Distinguish Cloudflare challenge, 403/429, login page, fake PDFs | Every HTTP response and before `printToPDF` |
-| **Network** | User-specified (`--proxy` / `--network` / interactive input) | Auto-detect VPN/proxy → **ask user** if undetected → domestic direct | No proxy/VPN adapter detected |
-| **Download Priority** | User-specified (interactive choice / `--priority`) | Default recommendation: PDF first, info table as fallback | Every run |
-| **Output Dir** | User-specified `--output` / `-o` path (**highest priority**) | `os.getcwd()` (directory where Claude / command was launched) | No `--output` flag provided |
+| **Network** | Interactive ask first (auto-detect only a default suggestion); `--proxy` / `--network` explicit choice wins | Non-interactive: auto-detect VPN/proxy (preferred) → domestic direct | Every run |
+| **Download Priority** | Interactive ask / `--priority` (**user priority always wins**) | Non-interactive default: PDF first with info-table fallback | Every run |
+| **Info Table Format** | Interactive ask / `--format` | Non-interactive default `xlsx` | Every run |
+| **Output Dir** | Interactive ask / `--output` / `-o` path (**highest priority**) | Default `os.getcwd()` (directory where Claude / command was launched) | Every run |
+| **Output Filename** | Interactive ask / `--filename` | Default timestamped name | Every run |
 
 **Key guarantee:** Under the default (PDF-first) priority, the info table is saved **before** PDF download is attempted — even if every PDF fails, you never lose the search results.
+
+---
+
+## Ask-First Mechanism
+
+Every option that affects the outcome is **asked to the user first**; auto-detection results are shown only as a recommended default and never silently decide for the user. Interactive mode (including CLI in an interactive terminal) asks item by item — press Enter to accept the default. **In non-interactive environments (Claude / other AI tools / scripts), no prompt is shown; the most convenient defaults for completing the task are used automatically.**
+
+| # | Question | Prompt / Default Suggestion |
+|---|----------|----------------------------|
+| 1 | **Network** | Show auto-detection as default: "use detected VPN/proxy / other VPN proxy / TUN mode / domestic direct" |
+| 2 | **Login status** | "Are you logged in to your institutional account in local Chrome?" logged in auto-read / CDP extraction / cookie file / open Chrome to log in / guest |
+| 3 | **Cookie source** | browser_cookie3 from disk (recommended) / CDP extraction (incl. session) / manual cookie JSON; **when reading fails, ask the next step** (CDP / file / guest / exit) instead of silently switching |
+| 4 | **Search criteria** | Search mode, keywords/journal/author/ISSN, count, sort, year range, article type |
+| 5 | **Download priority** | Recommended: PDF first, fall back to info table; or info table only / PDF only / custom |
+| 6 | **Info table format** | `xlsx` (default) / `csv` / `json` / `all` |
+| 7 | **Download location** | Default suggestion = launch `cwd`; custom path can be entered (user-specified has highest priority) |
+| 8 | **Output filename** | Default timestamped name; custom filename can be entered (without extension) |
+
+- Items already explicitly specified via CLI args/answers are not asked again
+- In an interactive terminal, CLI without a mode launches the full wizard; with partial args only the missing items are asked
+- Non-interactive (Claude etc.): auto-tries `browser_cookie3` (CDP extraction if empty), auto-detects VPN/proxy preferred, defaults to PDF-first + `xlsx` + current directory + timestamped filename
 
 ---
 
@@ -212,9 +235,25 @@ Info table: D:\work\...\keyword_ml_20261225_120000.xlsx
 
 ---
 
-## Network Environment: VPN First → Ask User → Domestic Direct
+## Network Environment: Interactive Ask → Auto-Detect (VPN First) → Domestic Direct
 
-### Auto-Detection (VPN/proxy interfaces first)
+### Interactive Mode (incl. CLI in an interactive terminal): Ask First
+
+Auto-detection result is shown as the **default suggestion** for the user to confirm:
+
+```
+[Network Environment]
+  Auto-detected: VPN/proxy network — via http://127.0.0.1:7897 (source: Windows system proxy)
+  Please confirm the network to use:
+    1. Use detected VPN/proxy http://127.0.0.1:7897 (default)
+    2. Use another VPN/proxy (enter proxy URL)
+    3. VPN TUN adapter mode (no proxy URL needed)
+    4. Domestic direct connection
+```
+
+When nothing is detected: "VPN/proxy (enter proxy URL) / VPN TUN mode / domestic direct (default)".
+
+### What Auto-Detection Checks (Used Directly in Non-Interactive Environments)
 
 1. Environment variables `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (upper and lower case)
 2. Windows registry system proxy (**checks `ProxyEnable=1` first**, parses `ProxyServer`, supports `http=...;https=...` format)
@@ -229,17 +268,17 @@ The final conclusion is printed at startup, e.g.:
 [Network] Domestic direct connection — no HTTP proxy or VPN virtual adapter detected
 ```
 
-### Ask the User When Nothing Is Detected
+### Non-Interactive Environments / Explicit Choice
 
-- **Interactive mode**: prompts to choose "use VPN/proxy (enter proxy URL, or press Enter for TUN mode)" or "domestic direct connection"
-- **CLI non-interactive**: specify explicitly with `--proxy URL` or `--network vpn|direct`; if not specified and interaction is unavailable, prints a notice and continues with domestic direct
+- **Non-interactive (Claude / other AI tools / scripts)**: no prompt; uses VPN/proxy (detected first) → domestic direct, whichever completes the task most conveniently
+- **`--proxy URL` / `--network vpn|direct`**: explicit choice has the highest priority and skips the question
 
 ### Consistent Across All Channels
 
-- HTTP proxy detected → Chrome is launched with `--proxy-server=...`, and `curl_cffi` search session and PDF download session receive `proxy=...`
-- TUN virtual adapter detected → system routing already goes through the VPN; no extra flags needed
+- HTTP proxy (confirmed by user or auto-detected) → Chrome is launched with `--proxy-server=...`, and `curl_cffi` search session and PDF download session receive `proxy=...`
+- TUN virtual adapter → system routing already goes through the VPN; no extra flags needed
 - Domestic direct → no proxy parameters injected
-- Priority: **explicit user choice > auto-detected VPN/proxy > ask user > domestic direct**
+- Priority: **explicit user choice > interactive confirmation > auto-detected VPN/proxy (non-interactive) > domestic direct**
 
 ---
 
