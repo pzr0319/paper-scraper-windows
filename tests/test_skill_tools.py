@@ -104,3 +104,25 @@ class TestSetupEnv(unittest.TestCase):
             rc = setup_env.main([])
         mrun.assert_not_called()
         self.assertEqual(rc, 1)
+
+
+class TestSkillDocs(unittest.TestCase):
+    def test_skill_frontmatter_and_references(self):
+        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(text.startswith("---\n"))
+        fm = text.split("---", 2)[1]
+        self.assertIn("name: paper-scraper", fm)
+        self.assertIn("description:", fm)
+        for kw in ("ScienceDirect", "INFORMS", "本地", "网页端", "不适用"):
+            self.assertIn(kw, fm)
+        for ref in ("doctor.py", "setup_env.py", "references/troubleshooting.md",
+                    "--priority", "--output", "--proxy", "--filename",
+                    '"<skill_dir>/'):
+            self.assertIn(ref, text)
+
+    def test_troubleshooting_exists(self):
+        p = REPO_ROOT / "references" / "troubleshooting.md"
+        self.assertTrue(p.exists())
+        text = p.read_text(encoding="utf-8")
+        for kw in ("403", "Cloudflare", "browser_cookie3", "Playwright", "doctor.py", "setup_env.py"):
+            self.assertIn(kw, text)
