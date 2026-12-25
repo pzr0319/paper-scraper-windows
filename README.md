@@ -119,6 +119,26 @@ Full dependency list: [`requirements.txt`](requirements.txt)
 
 ---
 
+## Using as a Claude Skill
+
+The `SKILL.md` at the repository root makes this repo directly usable as an Agent Skill — **only for local, interactive AI tools that can run local commands (e.g. Claude Code)**; **Claude web / mobile apps are not supported** (their sandbox cannot access your local Chrome login state or local files).
+
+Install:
+
+```bash
+git clone https://github.com/pzr0319/paper-scraper-windows ~/.claude/skills/paper-scraper
+```
+
+(On Windows you can also copy the folder to `%USERPROFILE%\.claude\skills\paper-scraper`.)
+
+Example prompts:
+- "Find 10 ScienceDirect papers about machine learning and download the PDFs to my Desktop"
+- "Export INFORMS papers about supply chain to CSV"
+
+On first use the AI runs `doctor.py` to check the environment (and `setup_env.py` after your consent if dependencies are missing), then asks you in chat about login status, network, search criteria, download priority, info-table format, download location and output filename.
+
+---
+
 ## Quick Start
 
 ### ScienceDirect

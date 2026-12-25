@@ -126,3 +126,15 @@ class TestSkillDocs(unittest.TestCase):
         text = p.read_text(encoding="utf-8")
         for kw in ("403", "Cloudflare", "browser_cookie3", "Playwright", "doctor.py", "setup_env.py"):
             self.assertIn(kw, text)
+
+
+class TestReadmeSkillSection(unittest.TestCase):
+    def test_readme_skill_section(self):
+        zh = (REPO_ROOT / "README_zh.md").read_text(encoding="utf-8")
+        en = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertIn("作为 Claude Skill 使用", zh)
+        self.assertIn("~/.claude/skills/paper-scraper", zh)
+        self.assertIn("不支持", zh)
+        self.assertIn("Using as a Claude Skill", en)
+        self.assertIn("~/.claude/skills/paper-scraper", en)
+        self.assertIn("not supported", en)

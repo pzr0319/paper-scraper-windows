@@ -119,6 +119,26 @@ pip install beautifulsoup4 lxml
 
 ---
 
+## 作为 Claude Skill 使用
+
+本仓库根目录的 `SKILL.md` 可直接作为 Agent Skill 使用 —— **仅适用于本地、可交互、能执行本地命令的 AI 工具（如 Claude Code）**；**不支持 Claude 网页端 / 手机端**（云端沙盒无法访问本机 Chrome 登录态与本地文件）。
+
+安装：
+
+```bash
+git clone https://github.com/pzr0319/paper-scraper-windows ~/.claude/skills/paper-scraper
+```
+
+（Windows 也可手动复制文件夹到 `%USERPROFILE%\.claude\skills\paper-scraper`。）
+
+示例对话：
+- "帮我找 10 篇关于 machine learning 的 ScienceDirect 论文，下载 PDF 到桌面"
+- "把 INFORMS 上 supply chain 的论文导出成 CSV"
+
+首次使用 AI 会先运行 `doctor.py` 自检环境（缺依赖时征得同意后运行 `setup_env.py`），再在对话中逐项询问登录状态、网络、搜索条件、下载优先级、信息表格格式、下载位置和输出文件名。
+
+---
+
 ## 快速上手
 
 ### ScienceDirect
