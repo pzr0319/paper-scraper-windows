@@ -23,34 +23,34 @@
 
 | 脚本 | 平台 | PDF 下载方式 |
 |------|------|-------------|
-| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | CDP `printToPDF`（绕过 Cloudflare） |
+| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | Chrome 下载（直连优先）→ CDP `printToPDF` → DevTools 拦截 |
 | `informs_scraper.py` / `informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Session Cookie 直连下载 |
 
-`_en.py` 结尾为英文界面版，其余为中文界面版，逻辑完全相同。
+`_en.py` 结尾为英文界面版，其余为中文界面版，逻辑基本相同（ScienceDirect 英文版没有 `download_pdfs` 主方法，降级链少一级，见下文）。
 
 ### 独立 CDP 工具
 
 | 脚本 | 用途 |
 |------|------|
-| `cdp_scraper.py` | CDP 搜索 + PDF 下载（独立运行，推荐中国大陆用户使用） |
+| `cdp_scraper.py` | CDP 搜索 + PDF 下载（独立运行，中国大陆推荐） |
 | `cdp_search.py` | 轻量 CDP 搜索（不下载 PDF） |
 | `extract_cookies_cdp.py` | 启动 Chrome 调试模式 + 通过 CDP 提取 Cookie |
 
 ---
 
-## 四层自动降级策略 (v2.1)
+## 核心策略总览
 
-所有抓取脚本均实现了完整的四层自动降级，确保最大成功率：
+| 环节 | 优先方案 | 降级 / 后续方案 | 触发条件 |
+|------|---------|----------------|---------|
+| **Cookie** | `browser_cookie3` 从 Chrome 磁盘读取 | CDP 真实 Chrome 提取（含 session cookie）→ 手动 Cookie 文件 / 游客 | `browser_cookie3` 未安装或读取为空 |
+| **搜索** | `curl_cffi` TLS 指纹模拟 | CDP 真实 Chrome 窗口（绕过 Cloudflare JS Challenge） | 搜索返回 0 条结果 |
+| **PDF 下载** | ① `download_pdfs_via_chrome`（策略 A `pdf_url` 直连优先） | ② `download_pdfs` → ③ CDP `printToPDF` → ④ DevTools 拦截 → 全部失败则保留信息表格 | 前一方法 0 篇成功或抛异常 |
+| **响应状态辨别** | 按 HTTP 状态码 / 响应头 / 正文判定 | 区分 Cloudflare 风控、403/429、登录页、假 PDF | 每次 HTTP 响应与 `printToPDF` 前 |
+| **网络** | 使用者指定（`--proxy` / `--network` / 交互输入） | 自动检测 VPN/代理 → 检测不到**询问使用者** → 国内直连 | 未检测到代理/VPN 网卡 |
+| **下载优先级** | 使用者指定（交互选择 / `--priority`） | 默认推荐：PDF 优先，失败回退信息表格 | 每次运行 |
+| **输出目录** | 使用者 `--output` / `-o` 指定路径（**优先级最高**） | `os.getcwd()`（启动 Claude / 命令时的目录） | 未提供 `--output` 参数 |
 
-| 层级 | 优先方案 | 降级方案 | 降级触发条件 |
-|------|---------|---------|-------------|
-| **Cookie** | `browser_cookie3`（从 Chrome 磁盘读取） | CDP 启动 Chrome（调试端口提取，含 session） | `browser_cookie3` 未安装或返回空 |
-| **搜索** | `curl_cffi` TLS 指纹模拟 | CDP 真实 Chrome 窗口（绕过 JS Challenge） | 搜索返回 0 条结果（Cloudflare 拦截） |
-| **PDF 下载** | Chrome 下载（策略A `pdf_url` 直连优先）→ CDP `printToPDF` → DevTools 拦截 | 信息表格 CSV（按下载优先级保存） | 前一级 0 成功或 PDF 下载失败 |
-| **输出目录** | 用户 `--output` 指定路径（优先级最高） | `os.getcwd()`（启动 Claude / 命令的目录） | 未提供 `--output` 参数 |
-| **网络** | 自动检测 VPN/代理（优先） | 询问使用者 → 国内直连 | 未检测到代理/VPN 网卡 |
-
-**关键保障：** CSV 信息表格在 PDF 下载**之前**就已保存——即使所有 PDF 都下载失败，搜索结果也不会丢失。
+**关键保障：** 在默认（PDF 优先）优先级下，信息表格在 PDF 下载**之前**就已保存——即使所有 PDF 都下载失败，搜索结果也不会丢失。
 
 ---
 
@@ -61,7 +61,8 @@
 抓取工具不会绕过付费墙——它们"借用"你现有的登录状态：
 
 - **TLS 方法**：从 Chrome 磁盘读取 Cookie（`browser_cookie3`），然后随每个 HTTP 请求发送。
-- **CDP 方法**：复制你的 Chrome Profile（包含登录 Cookie），启动一个真实 Chrome 窗口——ScienceDirect 看到的只是一个已登录的正常浏览器。
+- **CDP 方法**：复制你默认 Chrome Profile（包含登录 Cookie、Local Storage 等），启动一个真实 Chrome 窗口——ScienceDirect 看到的只是一个已登录的正常浏览器。
+- **CDP Cookie 降级**：`browser_cookie3` 未安装或读取为空时，会启动调试 Chrome 并通过 CDP 真正提取 Cookie（含 session cookie），而不是只启动 Chrome 不提取。
 
 没有有效登录，你仍然可以搜索和获取元数据，但无法下载全文 PDF。
 
@@ -79,6 +80,12 @@
 pip install curl_cffi websocket-client browser-cookie3 openpyxl
 ```
 
+ScienceDirect 的策略 A / 主方法 PDF 下载需要 Playwright（连接已启动的 Chrome 调试端口，无需额外下载浏览器）：
+
+```bash
+pip install playwright
+```
+
 如需使用 INFORMS 爬虫，额外安装：
 
 ```bash
@@ -94,14 +101,20 @@ pip install beautifulsoup4 lxml
 ### ScienceDirect
 
 ```bash
-# 交互式向导（首次使用推荐）
+# 交互式向导（首次使用推荐：会询问网络环境与下载优先级）
 python sd_scraper.py
 
-# 关键词搜索，保存为 XLSX
+# 关键词搜索，保存信息表格（PDF 优先，失败回退信息表格）
 python sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies
 
-# 关键词搜索 + 下载 PDF 到桌面
-python sd_scraper.py -m keyword -q "耐心资本" -n 10 --browser-cookies --download-pdfs --output "C:/Users/你的用户名/Desktop"
+# 关键词搜索 + 下载 PDF 到指定目录（--output 优先级最高）
+python sd_scraper.py -m keyword -q "耐心资本" -n 10 --browser-cookies --priority pdf --output "C:/Users/你的用户名/Desktop"
+
+# 只要信息表格，不下载 PDF
+python sd_scraper.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
+
+# 只要 PDF，不保存信息表格
+python sd_scraper.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
 
 # 浏览期刊（按时间倒序）
 python sd_scraper.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
@@ -109,11 +122,13 @@ python sd_scraper.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
 # 在指定期刊内按关键词搜索
 python sd_scraper.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
 
-# 按作者搜索
+# 按作者搜索 / 高级搜索
 python sd_scraper.py -m author -a "Zhang Wei" -n 30 --browser-cookies
+python sd_scraper.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
 
-# 高级搜索（组合条件）
-python sd_scraper.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --download-pdfs
+# 指定 VPN / 代理或强制国内直连
+python sd_scraper.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
+python sd_scraper.py -m keyword -q "machine learning" --browser-cookies --network direct
 ```
 
 ### INFORMS PubsOnLine
@@ -125,10 +140,8 @@ python informs_scraper.py
 # 关键词搜索
 python informs_scraper.py -m keyword -q "supply chain" -n 100 --browser-cookies
 
-# 浏览期刊
+# 浏览期刊 / 指定卷期目录
 python informs_scraper.py -m journal -j mnsc -n 200 --browser-cookies
-
-# 指定卷期目录
 python informs_scraper.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
 
 # 关键词搜索 + 下载 PDF
@@ -153,40 +166,143 @@ python informs_scraper.py -m keyword -q "machine learning" -n 50 --chrome-login 
 
 ---
 
-## PDF 下载原理
+## 下载优先级：PDF 还是信息表格
+
+我们的**推荐优先级**：**优先下载 PDF；若 PDF 失败/无权限，则保留信息表格（CSV/XLSX/JSON）作为降级**。但最终由使用者决定，**使用者优先级最高**。
+
+### 交互模式
+
+```
+【下载优先级】
+  我们的推荐优先级：优先下载 PDF；若 PDF 失败/无权限，则保留信息表格（CSV/XLSX/JSON）作为降级。
+    1. 同意推荐 —— PDF 优先，失败回退信息表格  [默认]
+    2. 仅生成信息表格（跳过 PDF 下载）
+    3. 我有自己的优先级（请直接输入说明）
+```
+
+选 3 时可输入关键词，例如「仅 CSV」「仅 PDF」「先表格后 PDF」，脚本会解析为对应模式。
+
+### CLI 模式
+
+| 参数 | 含义 |
+|------|------|
+| `--priority pdf`（默认）/ `--download-pdfs` | PDF 优先；失败/无权限时保留信息表格 |
+| `--priority table` | 仅生成信息表格，跳过 PDF 下载 |
+| `--priority pdf-only` | 仅下载 PDF，**不保存**信息表格 |
+
+### 结尾成果类型
+
+运行结束时会按磁盘上的**实际文件**（有效 PDF：非空且文件头为 `%PDF`）总结本次成果，明确告知拿到的是 PDF 还是仅信息表格：
+
+```
+============================================================
+完成！成果类型：PDF 3 篇 + 信息表格
+输出目录：D:\work\keyword_ml_20261225_120000
+PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
+信息表格：D:\work\...\keyword_ml_20261225_120000.xlsx
+============================================================
+```
+
+| 情况 | 结尾输出 |
+|------|---------|
+| 默认 + PDF 成功 | `成果类型：PDF N 篇 + 信息表格` |
+| 默认 + PDF 全失败 | `成果类型：仅信息表格（未下载到 PDF）` |
+| 选 2 / `--priority table` | `成果类型：仅信息表格（按您的优先级跳过 PDF 下载）` |
+| 仅 PDF（成功/失败） | `成果类型：仅 PDF N 篇（按您的优先级未保存信息表格）` / `无（PDF 下载失败，且未保存信息表格）` |
+
+---
+
+## 网络环境：VPN 优先 → 询问使用者 → 国内直连
+
+### 自动检测（优先 VPN/代理接口）
+
+1. 环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（大小写均检测）
+2. Windows 注册表系统代理（**先确认 `ProxyEnable=1`**，再解析 `ProxyServer`，兼容 `http=...;https=...` 格式）
+3. macOS 系统代理（`scutil --proxy`，检查 `HTTPEnable` / `HTTPSEnable`）
+4. VPN 虚拟网卡（TUN 模式）：Windows 通过 PowerShell `Get-NetAdapter` 检查状态为 Up 的网卡描述（Wintun / WireGuard / TAP-Windows / Clash / Mihomo / sing-box / Tailscale / ZeroTier 等）；macOS / Linux 检查 `tun` / `tap` / `wg` 接口
+
+运行开始时打印最终结论，例如：
+
+```
+[网络检测] VPN/代理网络 — 通过 http://127.0.0.1:7897（来源: Windows 系统代理）
+[网络检测] VPN 虚拟网卡模式 — Wintun Userspace Tunnel（TUN 全局代理）
+[网络检测] 国内网络直连 — 未检测到 HTTP 代理或 VPN 虚拟网卡
+```
+
+### 检测不到时主动询问使用者
+
+- **交互模式**：提示选择「使用 VPN/代理（可输入代理地址，按回车 = TUN 模式）」或「国内网络直连」
+- **CLI 非交互环境**：可用 `--proxy URL` 或 `--network vpn|direct` 显式指定；未指定且无法询问时打印提示后按国内直连继续
+
+### 网络方式全通道一致
+
+- 检测到 HTTP 代理 → 启动 Chrome 时追加 `--proxy-server=...`，`curl_cffi` 的搜索 session 与 PDF 下载 session 传 `proxy=...`
+- 检测到 TUN 虚拟网卡 → 系统路由本身已走 VPN，无需额外参数
+- 国内直连 → 不注入任何代理参数
+- 优先级：**使用者显式指定 > 自动检测的 VPN/代理 > 询问使用者 > 国内直连**
+
+---
+
+## 网页返回状态辨别
+
+为避免把登录页、风控页或"假 PDF"当成下载成功，每次 HTTP 响应与 CDP `printToPDF` 前都会做状态辨别：
+
+| 判定依据 | 结论 / 提示 |
+|---------|-------------|
+| 响应头 `cf-mitigated: challenge` 或正文含 challenge 特征 | Cloudflare 风控/人机验证页（HTML），非 PDF |
+| HTTP 401 / 403 | 无下载权限或机构登录已过期 |
+| HTTP 429 | 请求过于频繁，被限流 |
+| HTTP ≥ 400（其他） | 请求失败（带具体状态码） |
+| 最终 URL 被重定向到登录页 / CARSI / IdP | 被重定向到登录页，非 PDF |
+| 文件头为 `%PDF` 或 `Content-Type: application/pdf` | **真实 PDF，成功** |
+| `text/html` 或正文以 `<!DOCTYPE`/`<html` 开头（含 sign in/login/captcha） | 登录页/人机验证页（HTML），非 PDF |
+| 其他 | 响应不是 PDF（打印实际 Content-Type） |
+
+- **CDP `printToPDF` 前**：检查标签页最终 `location.href` 与 `document.contentType`，必须落到 `sciencedirectassets.com` 或 contentType 含 pdf；否则判失败，避免把登录页渲染成"假 PDF"
+- **DevTools 拦截**：失败 note 会带上实际 HTTP 状态码 / URL
+- **搜索 Token 获取**：区分「Cloudflare 风控拦截」与普通 HTTP 失败 / 未找到 searchToken
+
+---
+
+## PDF 下载原理与降级链
 
 ### ScienceDirect
 
-在中国大陆，Cloudflare 会拦截对 PDF 端点的直接 HTTP 请求。抓取工具使用两种策略：
+```
+中文版 sd_scraper.py：
+  ① download_pdfs_via_chrome
+      策略A：搜索结果里的 pdf_url 直连（带 md5/pid 的 pdfft 链接 → pdf.sciencedirectassets.com，curl_cffi 直连）
+      策略B：CDP 加载文章页 → 点击 View PDF → 捕获真实 URL → curl_cffi 直连
+  ② download_pdfs（主方法）
+      CDP 加载文章页 → 点击 View PDF → 捕获弹窗 URL → curl_cffi 直连
+  ③ cdp_download_pdfs（纯 CDP）
+      先确保带登录态的调试 Chrome → 逐篇打开 → printToPDF（需 cdp_scraper.py）
+  ④ download_pdfs_devtools（websocket-client）
+      通过 CDP Network/Fetch 事件拦截 PDF 响应字节
 
-**策略一 — TLS 指纹 (curl_cffi)：**
-- 在协议层面模拟 Chrome 的 TLS 指纹
-- 快速，不需要浏览器窗口
-- 在国外可用；在国内常被 Cloudflare JS Challenge 拦截
+英文版 sd_scraper_en.py：
+  ① download_pdfs_via_chrome → ② cdp_download_pdfs → ③ download_pdfs_devtools
+```
 
-**策略二 — Chrome DevTools Protocol (CDP)：**
-- 携带你现有的登录 Profile 启动一个真实的 Chrome 窗口
-- 在文章页面调用 `Page.printToPDF` CDP 命令
-- 解码 base64 PDF 响应后直接写入磁盘
-- **完全绕过 Cloudflare JS Challenge**——ScienceDirect 看到的是正常浏览器
-- 需要 Chrome 调试端口（9222）
+- 仅当前一级返回 **0 篇成功**（或抛异常）时才进入下一级；已存在的有效 PDF 计入成功，重跑不会空转
+- 调试 Chrome 统一使用 `%TEMP%\chrome_dbg_profile`（启动前由 `_prepare_debug_profile()` 复制默认 Chrome Profile 的 Cookies / Preferences / History / Local Storage / IndexedDB 等，保留机构登录态），调试端口 9222
 
 ```bash
 # 若 Chrome 尚未登录，先运行：
 python sd_scraper.py --open-browser-login
 # 再执行抓取：
-python sd_scraper.py -m keyword -q "turbine" -n 50 --browser-cookies --download-pdfs
+python sd_scraper.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
 ```
 
-### 独立 CDP 工具（推荐中国大陆用户使用）
+### 独立 CDP 工具（中国大陆推荐）
 
-由于 GFW DNS 污染和 Cloudflare JS Challenge，`curl_cffi` 搜索路径在中国大陆基本不可用。项目提供了独立的 CDP 工具直接操控 Chrome：
+由于 GFW DNS 污染和 Cloudflare JS Challenge，`curl_cffi` 搜索路径在中国大陆经常被拦截。`sd_scraper.py` 会自动降级到 CDP 搜索；也可以直接使用独立 CDP 工具：
 
 ```bash
 # 步骤 1：启动 Chrome 调试模式（自动检测代理）
 python extract_cookies_cdp.py
 
-# 步骤 2：CDP 搜索 + DOM 提取（元数据始终保存为 CSV）
+# 步骤 2：CDP 搜索 + DOM 提取（元数据始终保存为 CSV，默认输出到当前目录）
 python cdp_scraper.py "enterprise digital transformation" 5
 
 # 步骤 3：搜索 + PDF 下载到指定目录
@@ -197,17 +313,15 @@ python cdp_search.py "machine learning" 10
 ```
 
 `cdp_scraper.py` 特性：
-- 通过真实 Chrome 窗口完全绕过 Cloudflare JS Challenge
-- `_DOM_EXTRACT_JS` (~140行) 从 DOM 提取标题/作者/期刊/年份/PII/DOI
-- PDF 通过 `Page.printToPDF` CDP 命令捕获（base64 解码后保存）
-- 自动检测代理：环境变量 `HTTPS_PROXY` → Windows 注册表 → macOS `scutil --proxy`
-- 搜索失败不丢数据：CSV 在 PDF 下载**之前**已保存
-
-**重要提示：** CDP 工具同样需要你先在 Chrome 中登录 ScienceDirect。脚本会复制你的 Chrome Profile 以保留登录状态。
+- 通过真实 Chrome 窗口绕过 Cloudflare JS Challenge
+- `_DOM_EXTRACT_JS` 从 DOM 提取标题/作者/期刊/年份/PII/DOI
+- PDF 通过 `Page.printToPDF` 捕获（带落地页校验，防"假 PDF"）
+- 自动检测代理（VPN/代理优先，注册表校验 `ProxyEnable`，支持 TUN 网卡检测）
+- 默认输出到启动命令时的当前目录（`-o` 可覆盖）
 
 ### INFORMS
 
-INFORMS（Atypon 平台）的 PDF 端点没有 JS 验证，有效的 Session Cookie 即可直连下载。
+INFORMS（Atypon 平台）的 PDF 端点没有 JS 验证，有效的 Session Cookie 即可直连下载（带 401/403/429/登录页状态辨别）。
 
 ```bash
 # 方式一：从 Chrome 读取 Cookie（需提前在 Chrome 中登录）
@@ -224,17 +338,28 @@ python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --pass
 
 ## 输出目录结构
 
-默认输出到 `os.getcwd()`——即你启动脚本时所在的目录。使用 `--output` 可自定义。
+**默认输出到 `os.getcwd()`——即你启动 Claude / 其他 AI 工具 / 命令时所在的目录。** 使用 `--output`（或 `cdp_scraper.py` / INFORMS 的 `-o`）指定目录时，**使用者指定优先级最高**，CSV 表格与 PDF 都落在该目录下（PDF 在其 `pdfs/` 子目录）。
+
+交互模式会在输出目录下再建带时间戳的子目录：
 
 ```
-<输出目录>/
-└── keyword_machine_learning_20250628_120000/   ← 带时间戳的子目录
-    ├── keyword_machine_learning_20250628_120000.xlsx   ← 元数据
-    ├── keyword_machine_learning_20250628_120000.csv    ← CSV 备份
+<启动目录>/
+└── keyword_machine_learning_20261225_120000/       ← 交互模式：带时间戳的子目录
+    ├── keyword_machine_learning_20261225_120000.xlsx   ← 信息表格（默认格式）
+    ├── keyword_machine_learning_20261225_120000.csv    ← CSV 备份（--format csv/all）
     └── pdfs/
         ├── 001_Zhang_2024_Deep learning for...pdf
         ├── 002_Li_2023_Transfer learning in...pdf
         └── ...
+```
+
+CLI 模式直接输出到 `--output` 指定目录（或当前目录）：
+
+```
+<启动目录 or --output 目录>/
+├── keyword_machine_learning_20261225_120000.xlsx
+└── pdfs/
+    └── 001_Zhang_2024_Deep learning for...pdf
 ```
 
 ---
@@ -253,23 +378,26 @@ python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --pass
 | `-n`, `--count` | 最大抓取数量（默认 50） |
 | `--date` | 年份范围，如 `2020-2024` |
 | `--sort` | 排序：`relevance`（默认）/ `date` |
-| `--type` | 文章类型：`FLA` / `REV` / `SCO` |
-| `--browser-cookies` | 自动从本机 Chrome 读取 Cookie |
+| `--type` | 文章类型：`FLA` / `REV` / `SCO` 等 |
+| `--open-access` | 仅抓取开放获取文章 |
+| `--browser-cookies` | 自动从本机 Chrome 读取 Cookie（失败时降级 CDP 提取） |
 | `--cookies` | 指定 Cookie JSON 文件路径 |
 | `--format` | 输出格式：`xlsx`（默认）/ `csv` / `json` / `all` |
-| `--download-pdfs` | 搜索后下载 PDF（等价于 `--priority pdf`） |
+| `--download-pdfs` | 下载 PDF（等价于 `--priority pdf`） |
 | `--priority` | 下载优先级：`pdf`（默认，PDF 优先失败回退信息表格）/ `table`（仅信息表格）/ `pdf-only`（仅 PDF 不保存表格） |
 | `--proxy` | VPN/代理地址（如 `http://127.0.0.1:7897`），优先级高于自动检测 |
 | `--network` | 网络方式：`vpn` / `direct` |
-| `--output` | 自定义输出目录（默认：启动命令时的当前目录；指定后优先级最高） |
+| `--output` | 输出目录（默认：启动命令时的当前目录；指定后优先级最高） |
+| `--filename` | 自定义输出文件名（不含扩展名） |
 | `--open-browser-login` | 打开 Chrome 供机构登录 |
+| `--login-only` | 只打开 Chrome 等待登录，不执行搜索 |
 | `--interactive` | 启动交互式向导 |
 
 ### 独立 CDP 工具（`cdp_scraper.py`）
 
 | 参数 | 说明 |
 |------|------|
-| `query` | 搜索关键词（位置参数，必填） |
+| `query` | 搜索关键词（位置参数，默认 `enterprise digital transformation`） |
 | `count` | 最大抓取数量（位置参数，默认 3） |
 | `--download-pdfs` | 搜索后下载 PDF |
 | `-o`, `--output` | 输出目录（默认：启动命令时的当前目录） |
@@ -293,25 +421,25 @@ python informs_scraper.py -m keyword -q "inventory" -n 30 --member 123456 --pass
 | `--password` | 账号密码 |
 | `--format` | `csv`（默认）/ `json` / `xlsx` |
 | `--download-pdf` | 搜索后下载 PDF |
-| `-o`, `--output-dir` | 输出目录 |
+| `-o`, `--output-dir` | 输出目录（默认：启动命令时的当前目录） |
 
 ---
 
 ## 注意事项
 
 - **需要机构订阅权限**才能下载完整 PDF。开放获取文章无需登录。TLS 和 CDP 两种方法都依赖你现有的 Chrome 登录状态。
-- **在中国大陆**，请使用 CDP 工具（`cdp_scraper.py`）——`curl_cffi` 搜索几乎总会被 GFW + Cloudflare 拦截。
+- **在中国大陆**，`curl_cffi` 搜索/token 获取常被 GFW + Cloudflare 拦截；`sd_scraper.py` 会自动降级到 CDP 搜索，也可用 `--proxy` 指定本地代理或使用 `cdp_scraper.py`。
 - **请求限速**：脚本在每次请求之间加入随机延迟（默认 2–5 秒），请勿降低此数值。
 - **跨平台支持**：Windows / macOS / Linux 均已适配，脚本自动检测操作系统选择正确的 Chrome 路径。
 - **Cookie 有时效性**：Session Cookie 通常几天到几周后过期。遇到 403 错误时重新登录即可。
-- **CSV 表格在 PDF 下载之前就已保存**——即使所有 PDF 都失败，搜索结果也不会丢失。
+- **默认（PDF 优先）下信息表格在 PDF 下载之前就已保存**——即使所有 PDF 都失败，搜索结果也不会丢失（`--priority pdf-only` 除外）。
 - 请遵守所在机构及各出版商的使用条款，仅用于个人学术研究。
 
 ---
 
 ## 致谢
 
-本项目基于并深受 **[GAO-pooh/paper-scraper](https://github.com/GAO-pooh/paper-scraper)** 的启发——这是最初的 ScienceDirect 和 INFORMS macOS 爬虫项目。感谢他们的开创性工作，为本项目的跨平台适配、CDP 绕过 Cloudflare 以及四层自动降级策略奠定了基础。
+本项目基于并深受 **[GAO-pooh/paper-scraper](https://github.com/GAO-pooh/paper-scraper)** 的启发——这是最初的 ScienceDirect 和 INFORMS macOS 爬虫项目。感谢他们的开创性工作，为本项目的跨平台适配、CDP 绕过 Cloudflare 以及自动降级策略奠定了基础。
 
 ---
 

@@ -23,10 +23,10 @@
 
 | Script | Platform | PDF Download |
 |--------|----------|--------------|
-| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | CDP `printToPDF` (bypasses Cloudflare) |
+| `sd_scraper.py` / `sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | Chrome download (direct-first) → CDP `printToPDF` → DevTools capture |
 | `informs_scraper.py` / `informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Direct HTTP with session cookie |
 
-Files ending in `_en.py` are full English-interface versions; the others are Chinese-interface versions. Logic is identical.
+Files ending in `_en.py` are full English-interface versions; the others are Chinese-interface versions. Logic is essentially the same (the English ScienceDirect version has no `download_pdfs` main method, so its fallback chain has one fewer step — see below).
 
 ### Standalone CDP Tools
 
@@ -38,30 +38,31 @@ Files ending in `_en.py` are full English-interface versions; the others are Chi
 
 ---
 
-## Four-Layer Auto-Fallback Strategy (v2.1)
+## Core Strategy Overview
 
-The scrapers implement a complete four-layer fallback chain to maximize success rate:
+| Stage | Preferred | Fallback / Next Step | Trigger |
+|-------|-----------|----------------------|---------|
+| **Cookie** | `browser_cookie3` reads Chrome cookies from disk | CDP real Chrome extraction (incl. session cookies) → manual cookie file / guest | `browser_cookie3` not installed or returns empty |
+| **Search** | `curl_cffi` TLS fingerprint emulation | CDP real Chrome window (bypasses Cloudflare JS Challenge) | Search returns 0 results |
+| **PDF Download** | ① `download_pdfs_via_chrome` (Strategy A `pdf_url` direct first) | ② `download_pdfs` → ③ CDP `printToPDF` → ④ DevTools capture → info table fallback if all fail | Previous method got 0 successes or raised an exception |
+| **Response Status** | Classify by HTTP status / headers / body | Distinguish Cloudflare challenge, 403/429, login page, fake PDFs | Every HTTP response and before `printToPDF` |
+| **Network** | User-specified (`--proxy` / `--network` / interactive input) | Auto-detect VPN/proxy → **ask user** if undetected → domestic direct | No proxy/VPN adapter detected |
+| **Download Priority** | User-specified (interactive choice / `--priority`) | Default recommendation: PDF first, info table as fallback | Every run |
+| **Output Dir** | User-specified `--output` / `-o` path (**highest priority**) | `os.getcwd()` (directory where Claude / command was launched) | No `--output` flag provided |
 
-| Layer | Preferred | Fallback | When Fallback Triggers |
-|-------|-----------|----------|------------------------|
-| **Cookie** | `browser_cookie3` (reads Chrome cookies from disk) | CDP Chrome launch (extracts cookies via DevTools, incl. session) | `browser_cookie3` not installed or returns empty |
-| **Search** | `curl_cffi` TLS fingerprint emulation | CDP real Chrome window (bypasses JS Challenge) | Search returns 0 results (Cloudflare blocked) |
-| **PDF Download** | Chrome download (Strategy A `pdf_url` direct first) → CDP `printToPDF` → DevTools capture | Info table CSV (saved per download priority) | Previous method got 0 successes or PDF download fails |
-| **Output Dir** | User-specified `--output` path (highest priority) | `os.getcwd()` (directory where Claude/command was launched) | No `--output` flag provided |
-| **Network** | Auto-detected VPN/proxy (preferred) | Ask user → domestic direct | No proxy/VPN adapter detected |
-
-**Key guarantee:** the CSV info table is saved **before** PDF download is attempted. Even if every PDF fails, you never lose the search results.
+**Key guarantee:** Under the default (PDF-first) priority, the info table is saved **before** PDF download is attempted — even if every PDF fails, you never lose the search results.
 
 ---
 
 ## Authentication Required
 
-**Both TLS and CDP methods require a valid institutional login to ScienceDirect.**
+**Both TLS and CDP methods require a valid institutional login.**
 
 The scrapers do NOT bypass the paywall — they "borrow" your existing login state:
 
 - **TLS method**: reads cookies from your Chrome profile on disk (`browser_cookie3`), then sends them with every HTTP request.
-- **CDP method**: copies your Chrome profile (including login cookies) and launches a real Chrome window — ScienceDirect sees a normal logged-in browser.
+- **CDP method**: copies your default Chrome profile (login cookies, Local Storage, etc.) and launches a real Chrome window — ScienceDirect sees a normal logged-in browser.
+- **CDP cookie fallback**: when `browser_cookie3` is not installed or returns empty, the script launches the debug Chrome and actually extracts cookies via CDP (including session cookies), instead of merely launching Chrome without extracting anything.
 
 Without a valid login, you can still search and get metadata, but full-text PDFs will be blocked.
 
@@ -79,6 +80,12 @@ Without a valid login, you can still search and get metadata, but full-text PDFs
 pip install curl_cffi websocket-client browser-cookie3 openpyxl
 ```
 
+ScienceDirect Strategy A / main-method PDF downloads require Playwright (connects to the already-running Chrome debug port, no extra browser download needed):
+
+```bash
+pip install playwright
+```
+
 For INFORMS scraper, also install:
 
 ```bash
@@ -94,14 +101,20 @@ Full dependency list: [`requirements.txt`](requirements.txt)
 ### ScienceDirect
 
 ```bash
-# Interactive wizard (recommended for first use)
+# Interactive wizard (recommended for first use: asks about network and download priority)
 python sd_scraper_en.py
 
-# Keyword search — save metadata as XLSX
+# Keyword search, save info table (PDF first, info table fallback)
 python sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies
 
-# Keyword search + download PDFs to Desktop
-python sd_scraper_en.py -m keyword -q "patient capital" -n 10 --browser-cookies --download-pdfs --output "C:/Users/YourName/Desktop"
+# Keyword search + download PDFs to a custom directory (--output has highest priority)
+python sd_scraper_en.py -m keyword -q "patient capital" -n 10 --browser-cookies --priority pdf --output "C:/Users/YourName/Desktop"
+
+# Info table only, no PDF download
+python sd_scraper_en.py -m keyword -q "machine learning" -n 100 --browser-cookies --priority table
+
+# PDF only, do not save info table
+python sd_scraper_en.py -m keyword -q "machine learning" -n 50 --browser-cookies --priority pdf-only
 
 # Browse a journal (most recent first)
 python sd_scraper_en.py -m journal -j "Energy" -n 200 --browser-cookies --sort date
@@ -109,11 +122,13 @@ python sd_scraper_en.py -m journal -j "Energy" -n 200 --browser-cookies --sort d
 # Keyword search within a specific journal
 python sd_scraper_en.py -m journal_keyword -j "Renewable Energy" -q "solar cell" -n 50 --browser-cookies
 
-# Search by author
+# Search by author / advanced search
 python sd_scraper_en.py -m author -a "Zhang Wei" -n 30 --browser-cookies
+python sd_scraper_en.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --priority pdf
 
-# Advanced search (combine criteria)
-python sd_scraper_en.py -m advanced -q "deep learning" --date 2021-2024 --type REV -n 50 --browser-cookies --download-pdfs
+# Specify a VPN/proxy or force domestic direct connection
+python sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --proxy http://127.0.0.1:7897
+python sd_scraper_en.py -m keyword -q "machine learning" --browser-cookies --network direct
 ```
 
 ### INFORMS PubsOnLine
@@ -125,10 +140,8 @@ python informs_scraper_en.py
 # Keyword search
 python informs_scraper_en.py -m keyword -q "supply chain" -n 100 --browser-cookies
 
-# Browse a journal
+# Browse a journal / specific volume-issue TOC
 python informs_scraper_en.py -m journal -j mnsc -n 200 --browser-cookies
-
-# Specific volume/issue TOC
 python informs_scraper_en.py -m toc -j mnsc -v 71 -i 3 --browser-cookies
 
 # Keyword search + download PDFs
@@ -153,40 +166,143 @@ python informs_scraper_en.py -m keyword -q "machine learning" -n 50 --chrome-log
 
 ---
 
+## Download Priority: PDF or Info Table
+
+Our **recommended priority**: **PDF first; if PDF fails / no access, keep the info table (CSV/XLSX/JSON) as fallback.** The final decision belongs to the user — **the user's priority always wins.**
+
+### Interactive Mode
+
+```
+[Download Priority]
+  Our recommended priority: PDF first; if PDF fails/no access, keep the info table (CSV/XLSX/JSON) as fallback.
+    1. Accept recommendation — PDF first, fall back to info table  [default]
+    2. Info table only (skip PDF download)
+    3. My own priority (please describe)
+```
+
+Choosing 3 accepts keywords such as "CSV only", "PDF only", "table first then PDF", and maps them to the corresponding mode.
+
+### CLI Mode
+
+| Option | Meaning |
+|--------|---------|
+| `--priority pdf` (default) / `--download-pdfs` | PDF first; keep info table on failure / no access |
+| `--priority table` | Info table only; skip PDF download |
+| `--priority pdf-only` | PDF only; **do not save** the info table |
+
+### Final Outcome Type
+
+At the end of a run, the result is summarized based on the **actual files on disk** (valid PDF: non-empty and `%PDF` header), clearly stating whether you got PDFs or only the info table:
+
+```
+============================================================
+Done! Outcome: 3 PDF(s) + info table
+Output directory: D:\work\keyword_ml_20261225_120000
+PDF directory: D:\work\keyword_ml_20261225_120000\pdfs
+Info table: D:\work\...\keyword_ml_20261225_120000.xlsx
+============================================================
+```
+
+| Situation | Final output |
+|-----------|--------------|
+| Default + PDF success | `Outcome: N PDF(s) + info table` |
+| Default + all PDFs failed | `Outcome: info table only (no PDF downloaded)` |
+| Option 2 / `--priority table` | `Outcome: info table only (PDF download skipped per your priority)` |
+| PDF-only (success/failure) | `Outcome: PDF only, N paper(s) (...)` / `none (PDF download failed, and info table not saved per your priority)` |
+
+---
+
+## Network Environment: VPN First → Ask User → Domestic Direct
+
+### Auto-Detection (VPN/proxy interfaces first)
+
+1. Environment variables `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (upper and lower case)
+2. Windows registry system proxy (**checks `ProxyEnable=1` first**, parses `ProxyServer`, supports `http=...;https=...` format)
+3. macOS system proxy (`scutil --proxy`, checks `HTTPEnable` / `HTTPSEnable`)
+4. VPN virtual adapter (TUN mode): Windows uses PowerShell `Get-NetAdapter` to inspect Up adapters (Wintun / WireGuard / TAP-Windows / Clash / Mihomo / sing-box / Tailscale / ZeroTier, etc.); macOS / Linux checks `tun` / `tap` / `wg` interfaces
+
+The final conclusion is printed at startup, e.g.:
+
+```
+[Network] VPN/proxy network — via http://127.0.0.1:7897 (source: Windows system proxy)
+[Network] VPN virtual adapter mode — Wintun Userspace Tunnel (TUN global proxy)
+[Network] Domestic direct connection — no HTTP proxy or VPN virtual adapter detected
+```
+
+### Ask the User When Nothing Is Detected
+
+- **Interactive mode**: prompts to choose "use VPN/proxy (enter proxy URL, or press Enter for TUN mode)" or "domestic direct connection"
+- **CLI non-interactive**: specify explicitly with `--proxy URL` or `--network vpn|direct`; if not specified and interaction is unavailable, prints a notice and continues with domestic direct
+
+### Consistent Across All Channels
+
+- HTTP proxy detected → Chrome is launched with `--proxy-server=...`, and `curl_cffi` search session and PDF download session receive `proxy=...`
+- TUN virtual adapter detected → system routing already goes through the VPN; no extra flags needed
+- Domestic direct → no proxy parameters injected
+- Priority: **explicit user choice > auto-detected VPN/proxy > ask user > domestic direct**
+
+---
+
+## Response Status Discrimination
+
+To avoid mistaking login pages, challenge pages, or "fake PDFs" for successful downloads, every HTTP response and every CDP `printToPDF` is validated:
+
+| Signal | Conclusion / Message |
+|--------|----------------------|
+| Header `cf-mitigated: challenge` or challenge markers in body | Cloudflare challenge/bot-check page (HTML), not PDF |
+| HTTP 401 / 403 | No download permission or institutional login expired |
+| HTTP 429 | Rate limited |
+| HTTP ≥ 400 (other) | Request failed (with specific status code) |
+| Final URL redirected to login page / CARSI / IdP | Redirected to login page, not PDF |
+| Body starts with `%PDF` or `Content-Type: application/pdf` | **Real PDF, success** |
+| `text/html` or body starts with `<!DOCTYPE`/`<html` (incl. sign in/login/captcha) | Login/challenge page (HTML), not PDF |
+| Other | Response is not PDF (prints actual Content-Type) |
+
+- **Before CDP `printToPDF`**: checks the tab's final `location.href` and `document.contentType`; must land on `sciencedirectassets.com` or have a PDF content type, otherwise fails — preventing the login page from being rendered into a "fake PDF"
+- **DevTools capture**: failure notes include the actual HTTP status code / URL
+- **Search token fetching**: distinguishes "blocked by Cloudflare challenge" from ordinary HTTP failure / searchToken missing
+
+---
+
 ## How PDF Download Works
 
 ### ScienceDirect
 
-Cloudflare blocks direct HTTP requests to PDF endpoints in mainland China. The scrapers use two strategies:
+```
+Chinese version sd_scraper.py:
+  ① download_pdfs_via_chrome
+      Strategy A: direct download via search result pdf_url (pdfft link with md5/pid → pdf.sciencedirectassets.com, curl_cffi)
+      Strategy B: CDP loads article page → clicks View PDF → captures real URL → curl_cffi direct
+  ② download_pdfs (main method)
+      CDP loads article page → clicks View PDF → captures popup URL → curl_cffi direct
+  ③ cdp_download_pdfs (pure CDP)
+      Ensures logged-in debug Chrome → opens each paper → printToPDF (requires cdp_scraper.py)
+  ④ download_pdfs_devtools (websocket-client)
+      Captures PDF response bytes via CDP Network/Fetch events
 
-**Strategy 1 — TLS fingerprint (curl_cffi):**
-- Emulates Chrome's TLS fingerprint at the protocol level
-- Fast, no browser window needed
-- Works outside mainland China; inside China, often blocked by Cloudflare JS Challenge
+English version sd_scraper_en.py:
+  ① download_pdfs_via_chrome → ② cdp_download_pdfs → ③ download_pdfs_devtools
+```
 
-**Strategy 2 — Chrome DevTools Protocol (CDP):**
-- Launches a real Chrome window with your existing login profile
-- Calls `Page.printToPDF` CDP command on the article page
-- Decodes the base64 PDF response and writes it to disk
-- **Completely bypasses Cloudflare JS Challenge** — ScienceDirect sees a normal browser
-- Requires Chrome debug port (port 9222)
+- Moves to the next step only when the previous one returns **0 successes** (or raises); already-existing valid PDFs count as successes so re-runs don't cascade through every method
+- Debug Chrome uniformly uses `%TEMP%\chrome_dbg_profile` (prepared by `_prepare_debug_profile()` copying the default Chrome Profile's Cookies / Preferences / History / Local Storage / IndexedDB, preserving institutional login), debug port 9222
 
 ```bash
 # If Chrome isn't already logged in, use this first:
 python sd_scraper_en.py --open-browser-login
 # Then run your actual scrape:
-python sd_scraper_en.py -m keyword -q "turbine" -n 50 --browser-cookies --download-pdfs
+python sd_scraper_en.py -m keyword -q "turbine" -n 50 --browser-cookies --priority pdf
 ```
 
-### Standalone CDP Tools (Recommended for users in mainland China)
+### Standalone CDP Tools (Recommended for mainland China)
 
-Due to GFW DNS poisoning and Cloudflare JS Challenges, the `curl_cffi` search path often does not work from mainland China. The standalone CDP tools drive Chrome directly:
+Due to GFW DNS poisoning and Cloudflare JS Challenges, the `curl_cffi` search path is frequently blocked from mainland China. `sd_scraper.py` automatically falls back to CDP search; the standalone CDP tools are also available:
 
 ```bash
 # Step 1: Launch Chrome with debug port (auto-detects proxy)
 python extract_cookies_cdp.py
 
-# Step 2: CDP search + DOM extraction (metadata always saved as CSV)
+# Step 2: CDP search + DOM extraction (metadata always saved as CSV, default output = current directory)
 python cdp_scraper.py "enterprise digital transformation" 5
 
 # Step 3: Search + PDF download to custom directory
@@ -197,23 +313,21 @@ python cdp_search.py "machine learning" 10
 ```
 
 `cdp_scraper.py` features:
-- Bypasses Cloudflare JS Challenge completely via a real Chrome window
-- `_DOM_EXTRACT_JS` (~140 lines) extracts title/author/journal/year/PII/DOI from the DOM
-- PDF captured via `Page.printToPDF` CDP command (base64-decoded, saved to disk)
-- Auto-detects proxy: env var `HTTPS_PROXY` → Windows registry → macOS `scutil --proxy`
-- CSV always saved **before** PDF attempt — failed downloads don't lose data
-
-**Important:** CDP tools require you to be logged in to ScienceDirect in Chrome first. The script copies your Chrome profile to preserve the login session.
+- Bypasses Cloudflare JS Challenge via a real Chrome window
+- `_DOM_EXTRACT_JS` extracts title/author/journal/year/PII/DOI from the DOM
+- PDF captured via `Page.printToPDF` (with landing-page validation to prevent "fake PDFs")
+- Auto-detects proxy (VPN/proxy preferred, registry checks `ProxyEnable`, supports TUN adapter detection)
+- Defaults output to the current directory at launch (`-o` overrides)
 
 ### INFORMS
 
-INFORMS (Atypon platform) does not enforce JS challenges on PDF endpoints — a valid session cookie is sufficient.
+INFORMS (Atypon platform) does not enforce JS challenges on PDF endpoints — a valid session cookie is sufficient (with 401/403/429/login-page status discrimination).
 
 ```bash
 # Option 1: read cookies from Chrome (must be logged in already)
 python informs_scraper_en.py -m keyword -q "inventory" -n 30 --browser-cookies --download-pdf
 
-# Option 2: pop up Chrome, log in, then auto-extract cookies
+# Option 2: pop up Chrome, log in, then auto-extract cookies (most recommended)
 python informs_scraper_en.py -m keyword -q "inventory" -n 30 --chrome-login --download-pdf
 
 # Option 3: member credentials (direct login)
@@ -224,17 +338,28 @@ python informs_scraper_en.py -m keyword -q "inventory" -n 30 --member 123456 --p
 
 ## Output
 
-Output defaults to `os.getcwd()` — the directory where you launched the script. Use `--output` to customize.
+**Output defaults to `os.getcwd()` — the directory where you launched Claude / another AI tool / the command.** When `--output` (or `-o` for `cdp_scraper.py` / INFORMS) is provided, **the user-specified directory has the highest priority**; both the info table and PDFs go there (PDFs under its `pdfs/` subdirectory).
+
+Interactive mode additionally creates a timestamped subfolder:
 
 ```
-<output_dir>/
-└── keyword_machine_learning_20250628_120000/   ← timestamped subfolder
-    ├── keyword_machine_learning_20250628_120000.xlsx   ← metadata
-    ├── keyword_machine_learning_20250628_120000.csv    ← CSV backup
+<launch dir>/
+└── keyword_machine_learning_20261225_120000/       ← interactive mode: timestamped subfolder
+    ├── keyword_machine_learning_20261225_120000.xlsx   ← info table (default format)
+    ├── keyword_machine_learning_20261225_120000.csv    ← CSV backup (--format csv/all)
     └── pdfs/
         ├── 001_Zhang_2024_Deep learning for...pdf
         ├── 002_Li_2023_Transfer learning in...pdf
         └── ...
+```
+
+CLI mode writes directly to the `--output` directory (or current directory):
+
+```
+<launch dir or --output dir>/
+├── keyword_machine_learning_20261225_120000.xlsx
+└── pdfs/
+    └── 001_Zhang_2024_Deep learning for...pdf
 ```
 
 ---
@@ -253,23 +378,26 @@ Output defaults to `os.getcwd()` — the directory where you launched the script
 | `-n`, `--count` | Max papers to fetch (default: 50) |
 | `--date` | Year range, e.g. `2020-2024` |
 | `--sort` | `relevance` (default) or `date` |
-| `--type` | Article type: `FLA` / `REV` / `SCO` |
-| `--browser-cookies` | Auto-read cookies from local Chrome |
+| `--type` | Article type: `FLA` / `REV` / `SCO`, etc. |
+| `--open-access` | Fetch open-access articles only |
+| `--browser-cookies` | Auto-read cookies from local Chrome (falls back to CDP extraction) |
 | `--cookies` | Path to a cookie JSON file |
 | `--format` | Output format: `xlsx` (default) / `csv` / `json` / `all` |
-| `--download-pdfs` | Download PDFs after saving metadata (equivalent to `--priority pdf`) |
+| `--download-pdfs` | Download PDFs (equivalent to `--priority pdf`) |
 | `--priority` | Download priority: `pdf` (default, PDF first with info-table fallback) / `table` (info table only) / `pdf-only` (PDF only, no info table) |
 | `--proxy` | VPN/proxy URL (e.g. `http://127.0.0.1:7897`), takes precedence over auto-detect |
 | `--network` | Network mode: `vpn` / `direct` |
-| `--output` | Custom output directory (default: current directory at launch; highest priority) |
+| `--output` | Output directory (default: current directory at launch; highest priority when specified) |
+| `--filename` | Custom output filename (without extension) |
 | `--open-browser-login` | Open Chrome for manual institutional login |
+| `--login-only` | Open Chrome for login only, without running a search |
 | `--interactive` | Launch interactive wizard |
 
 ### Standalone CDP (`cdp_scraper.py`)
 
 | Argument | Description |
 |----------|-------------|
-| `query` | Search keywords (positional, required) |
+| `query` | Search keywords (positional, default `enterprise digital transformation`) |
 | `count` | Max papers to fetch (positional, default: 3) |
 | `--download-pdfs` | Download PDFs after search |
 | `-o`, `--output` | Output directory (default: current directory at launch) |
@@ -293,25 +421,25 @@ Output defaults to `os.getcwd()` — the directory where you launched the script
 | `--password` | Account password |
 | `--format` | `csv` (default) / `json` / `xlsx` |
 | `--download-pdf` | Download PDFs after scraping |
-| `-o`, `--output-dir` | Output directory |
+| `-o`, `--output-dir` | Output directory (default: current directory at launch) |
 
 ---
 
 ## Notes
 
 - **Institutional access required** for full-text PDF download. Open-access papers can be downloaded without login. Both TLS and CDP methods depend on your existing Chrome login session.
-- **In mainland China**, use the CDP tools (`cdp_scraper.py`) — `curl_cffi` searches are almost always blocked by the GFW + Cloudflare.
+- **In mainland China**, `curl_cffi` search/token fetching is frequently blocked by GFW + Cloudflare; `sd_scraper.py` automatically falls back to CDP search. You can also pass `--proxy` for a local proxy or use `cdp_scraper.py`.
 - **Rate limiting**: the scraper adds random delays between requests (default 2–5 s). Do not reduce these aggressively.
 - **Cross-platform**: Windows, macOS, and Linux are fully supported. The scripts auto-detect the OS and select the correct Chrome path automatically.
 - **Cookie expiry**: session cookies expire (typically days to weeks). Re-login if you encounter 403 errors.
-- **CSV is always saved before PDF download** — even if all PDFs fail, your search results are safe.
+- **Under the default (PDF-first) priority, the info table is saved before PDF download** — even if all PDFs fail, your search results are safe (except `--priority pdf-only`).
 - Use responsibly and in accordance with your institution's and the publishers' terms of service.
 
 ---
 
 ## Acknowledgments
 
-This project is based on and heavily inspired by **[GAO-pooh/paper-scraper](https://github.com/GAO-pooh/paper-scraper)** — the original ScienceDirect & INFORMS scraper for macOS. We are grateful for their pioneering work, which provided the foundation for the cross-platform adaptation, CDP-based Cloudflare bypass, and four-layer auto-fallback strategy implemented here.
+This project is based on and heavily inspired by **[GAO-pooh/paper-scraper](https://github.com/GAO-pooh/paper-scraper)** — the original ScienceDirect & INFORMS scraper for macOS. We are grateful for their pioneering work, which provided the foundation for the cross-platform adaptation, CDP-based Cloudflare bypass, and auto-fallback strategy implemented here.
 
 ---
 
