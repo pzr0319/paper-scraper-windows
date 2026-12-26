@@ -70,7 +70,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    python "<skill_dir>/scripts/doctor.py"
    ```
    to check Python, required/optional dependencies, the 8 scripts, Chrome, network and cookie counts. If dependencies are missing it explains and, after your consent, runs `python "<skill_dir>/scripts/setup_env.py" --yes` to install them; if Chrome is not signed in to your institution it guides you to sign in first.
-2. **Ask the literature search requirements first, before searching** (do not run any search until the user answers; never silently use defaults; never re-ask what has already been answered) — always confirm the keywords/topic (never preset an example keyword), platform, count, sort criterion, etc.:
+2. **First use after installation must also start by asking: "What literature are you looking for?"** and go through all questions below before searching (never start with example/test keywords). **Ask the literature search requirements first, before searching** (do not run any search until the user answers; never silently use defaults; never re-ask what has already been answered) — always confirm the keywords/topic (never preset an example keyword), platform, count, sort criterion, etc.:
 
    | # | Question | Suggested default |
    |---|----------|-------------------|

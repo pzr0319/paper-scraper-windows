@@ -2575,6 +2575,15 @@ def _input_int(prompt, default):
     except ValueError:
         return default
 
+def _input_required(prompt):
+    """必填输入：留空会一直重问，确保使用者亲自回答要找什么文献。"""
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw:
+            return raw
+        print("  此项必填，请输入后再继续。")
+
+
 def _input_optional(prompt):
     raw = input(f"{prompt} [留空跳过]: ").strip()
     return raw if raw else None
@@ -2788,7 +2797,8 @@ def interactive_mode():
         print("\n已退出（未执行抓取）。")
         return
 
-    # ── 搜索模式 ──────────────────────────────────────────────────
+    # ── 先问：你想查找什么文献？（必填项不允许留空）────────────────
+    print("\n【你想查找什么文献？】请回答以下检索要求（带 * 的为必填）：")
     print("\n【搜索模式】")
     modes = {
         "1": ("keyword",         "按关键词搜索"),
@@ -2800,24 +2810,47 @@ def interactive_mode():
     }
     for k, (_, desc) in modes.items():
         print(f"  {k}. {desc}")
-    choice = input("  请选择 [1-6]: ").strip()
-    mode = modes.get(choice, ("keyword", ""))[0]
+    while True:
+        choice = input("  请选择 [1-6]: ").strip()
+        if choice in modes:
+            break
+        print("  请输入 1-6 之间的编号。")
+    mode = modes[choice][0]
 
-    # ── 采集参数 ──────────────────────────────────────────────────
+    # ── 采集参数（必填项不允许留空）────────────────────────────────
     print("\n【搜索参数】")
-    query      = _input_optional("  关键词（如 machine learning）")
-    journal    = _input_optional("  期刊名称（如 Energy）")
-    author     = _input_optional("  作者（如 Zhang Wei）")
-    issn       = _input_optional("  期刊 ISSN（如 0360-5442）")
+    query = journal = author = issn = None
+    if mode in ("keyword", "journal_keyword"):
+        query = _input_required("  * 检索关键词 / 主题")
+    if mode in ("journal", "journal_keyword"):
+        journal = _input_required("  * 期刊名称")
+    if mode == "author":
+        author = _input_required("  * 作者姓名")
+    if mode == "issn":
+        issn = _input_required("  * 期刊 ISSN")
+    if mode == "advanced":
+        print("  以下条件至少填写一项：")
+        while True:
+            query   = _input_optional("  关键词 / 检索式")
+            journal = _input_optional("  期刊名称")
+            author  = _input_optional("  作者")
+            issn    = _input_optional("  期刊 ISSN")
+            if any([query, journal, author, issn]):
+                break
+            print("  至少需要填写一个检索条件（关键词 / 期刊 / 作者 / ISSN）。")
     date_range = _input_optional("  年份范围（如 2020-2024）")
     print("  文章类型: FLA=完整文章  REV=综述  SCO=短通讯  留空=全部")
     article_type = _input_optional("  文章类型")
     count      = _input_int("  最大抓取数量", 50)
-    sort_raw   = input("  排序方式 relevance/date [默认 relevance]: ").strip()
-    if sort_raw == "date-asc":
-        _reject_unsupported_sort(sort_raw)
-        return
-    sort_by    = sort_raw if sort_raw in ("relevance", "date") else "relevance"
+    while True:
+        sort_raw = input("  排序方式：relevance（相关度）/ date（最新优先）[默认 relevance]: ").strip()
+        if sort_raw == "date-asc":
+            _reject_unsupported_sort(sort_raw)
+            continue
+        if sort_raw in ("", "relevance", "date"):
+            break
+        print("  请输入 relevance 或 date。")
+    sort_by = sort_raw or "relevance"
 
     # ── 搜索阶段：TLS 优先 → CDP 降级 ────────────────────────────
     print("\n" + "─" * 40)

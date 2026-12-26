@@ -2278,6 +2278,15 @@ def _input_int(prompt, default):
     except ValueError:
         return default
 
+def _input_required(prompt):
+    """Required input: re-ask on blank so the user always answers what to search for."""
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw:
+            return raw
+        print("  This field is required; please enter a value.")
+
+
 def _input_optional(prompt):
     raw = input(f"{prompt} [leave blank to skip]: ").strip()
     return raw if raw else None
@@ -2493,7 +2502,8 @@ def interactive_mode():
         print("\nExited (no scraping performed).")
         return
 
-    # ── Search mode ───────────────────────────────────────────────────────────
+    # ── First ask: what literature are you looking for? (required fields cannot be blank)
+    print("\n[What literature are you looking for?] Please answer the search requirements (* = required):")
     print("\n[Search Mode]")
     modes = {
         "1": ("keyword",         "Search by keyword"),
@@ -2505,24 +2515,47 @@ def interactive_mode():
     }
     for k, (_, desc) in modes.items():
         print(f"  {k}. {desc}")
-    choice = input("  Choose [1-6]: ").strip()
-    mode = modes.get(choice, ("keyword", ""))[0]
+    while True:
+        choice = input("  Choose [1-6]: ").strip()
+        if choice in modes:
+            break
+        print("  Please enter a number between 1 and 6.")
+    mode = modes[choice][0]
 
-    # ── Search parameters ─────────────────────────────────────────────────────
+    # ── Search parameters (required fields cannot be blank) ───────────────────
     print("\n[Search Parameters]")
-    query      = _input_optional("  Keywords (e.g. machine learning)")
-    journal    = _input_optional("  Journal name (e.g. Energy)")
-    author     = _input_optional("  Author name (e.g. Zhang Wei)")
-    issn       = _input_optional("  Journal ISSN (e.g. 0360-5442)")
+    query = journal = author = issn = None
+    if mode in ("keyword", "journal_keyword"):
+        query = _input_required("  * Keywords / topic")
+    if mode in ("journal", "journal_keyword"):
+        journal = _input_required("  * Journal name")
+    if mode == "author":
+        author = _input_required("  * Author name")
+    if mode == "issn":
+        issn = _input_required("  * Journal ISSN")
+    if mode == "advanced":
+        print("  Enter at least one criterion:")
+        while True:
+            query   = _input_optional("  Keywords / query")
+            journal = _input_optional("  Journal name")
+            author  = _input_optional("  Author name")
+            issn    = _input_optional("  Journal ISSN")
+            if any([query, journal, author, issn]):
+                break
+            print("  At least one criterion (keywords / journal / author / ISSN) is required.")
     date_range = _input_optional("  Year range (e.g. 2020-2024)")
     print("  Article type: FLA=Full Article  REV=Review  SCO=Short Comm.  (blank=all)")
     article_type = _input_optional("  Article type")
     count      = _input_int("  Max papers to fetch", 50)
-    sort_raw   = input("  Sort by: relevance / date [default relevance]: ").strip()
-    if sort_raw == "date-asc":
-        _reject_unsupported_sort(sort_raw)
-        return
-    sort_by    = sort_raw if sort_raw in ("relevance", "date") else "relevance"
+    while True:
+        sort_raw = input("  Sort by: relevance / date (newest first) [default relevance]: ").strip()
+        if sort_raw == "date-asc":
+            _reject_unsupported_sort(sort_raw)
+            continue
+        if sort_raw in ("", "relevance", "date"):
+            break
+        print("  Please enter relevance or date.")
+    sort_by = sort_raw or "relevance"
 
     # ── Search phase: TLS first → CDP fallback ────────────────────────────────
     print("\n" + "─" * 40)

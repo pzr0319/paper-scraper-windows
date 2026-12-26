@@ -1615,20 +1615,42 @@ def _build_parser():
     return p
 
 
+def _input_required(prompt):
+    """必填输入：留空会一直重问，确保使用者亲自回答要找什么文献。"""
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw:
+            return raw
+        print("  此项必填，请输入后再继续。")
+
+
+def _input_required_int(prompt):
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw.isdigit():
+            return int(raw)
+        print("  请输入数字。")
+
+
 def _interactive_mode():
     """交互式向导（无参数运行时启动）。"""
     print("=" * 60)
     print("  INFORMS PubsOnLine 论文抓取工具 v1.0")
     print("=" * 60)
     print()
+    print("【你想查找什么文献？】请回答以下检索要求：")
     print("搜索模式：")
     print("  1. 关键词搜索")
     print("  2. 按期刊浏览")
     print("  3. 指定卷期目录")
     print("  4. 高级搜索（组合条件）")
     mode_map = {"1": "keyword", "2": "journal", "3": "toc", "4": "advanced"}
-    mode_choice = input("\n请选择（1-4，默认 1）: ").strip() or "1"
-    mode = mode_map.get(mode_choice, "keyword")
+    while True:
+        mode_choice = input("\n请选择（1-4）: ").strip()
+        if mode_choice in mode_map:
+            break
+        print("  请输入 1-4 之间的编号。")
+    mode = mode_map[mode_choice]
 
     query      = None
     journal    = None
@@ -1637,18 +1659,20 @@ def _interactive_mode():
     author     = None
     date_range = None
 
-    if mode in ("keyword", "advanced"):
-        query = input("搜索关键词（支持 AND/OR/NOT）: ").strip()
+    if mode == "keyword":
+        query = _input_required("检索关键词 / 主题（支持 AND/OR/NOT）")
+    elif mode == "advanced":
+        query = input("检索关键词 / 主题（可选，回车跳过；支持 AND/OR/NOT）: ").strip() or None
 
     if mode == "journal":
         print(f"\n期刊代码：{', '.join(JOURNAL_NAMES.keys())}")
-        journal = input("期刊代码: ").strip().lower()
+        journal = _input_required("期刊代码").lower()
 
     if mode == "toc":
         print(f"\n期刊代码：{', '.join(JOURNAL_NAMES.keys())}")
-        journal = input("期刊代码: ").strip().lower()
-        volume  = int(input("卷号（如 71）: ").strip())
-        issue   = int(input("期号（如 3）: ").strip())
+        journal = _input_required("期刊代码").lower()
+        volume  = _input_required_int("卷号（如 71）")
+        issue   = _input_required_int("期号（如 3）")
 
     if mode == "advanced":
         j = input("限定期刊代码（可选，回车跳过）: ").strip().lower()
@@ -1657,6 +1681,9 @@ def _interactive_mode():
         author = a or None
         d = input("年份范围（如 2020-2024，可选）: ").strip()
         date_range = d or None
+        while not any([query, journal, author, date_range]):
+            print("  高级搜索至少需要填写一个检索条件（关键词 / 期刊 / 作者 / 年份）。")
+            query = _input_required("检索关键词 / 主题（支持 AND/OR/NOT）")
 
     count = int(input("\n最多抓取多少篇（默认 100）: ").strip() or "100")
     if mode in ("keyword", "advanced"):

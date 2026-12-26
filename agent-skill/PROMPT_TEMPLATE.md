@@ -14,7 +14,8 @@
    （Windows 路径为 %USERPROFILE%\.claude\skills\paper-scraper），确保 SKILL.md 位于该目录根目录；
 3. 运行环境自检：python "~/.claude/skills/paper-scraper/scripts/doctor.py"
    （Windows 下把 ~ 换成实际用户目录），把检查结果告诉我；如有缺失依赖或未找到 Chrome，请说明原因，并在我同意后再安装或处理；
-4. 安装完成后提醒我：新安装的 Skill 需要重启 Claude Code 会话才会被发现，并告诉我重启后怎么触发它。
+4. 安装完成后提醒我：新安装的 Skill 需要重启 Claude Code 会话才会被发现，并告诉我重启后怎么触发它；
+5. 重启后我第一次使用这个 Skill 时，请先问我「你想查找什么文献？」，并按 SKILL.md 的步骤 1 逐项询问完整检索要求（平台、关键词/主题、数量、排序标准、年份、下载优先级、表格格式、保存位置、登录与网络方式等），不要替我预设关键词，也不要用示例关键词（如 machine learning / digital transformation）直接开始搜索。
 ```
 
 手工安装命令（供参考，Git Bash / macOS / Linux）：
@@ -65,7 +66,7 @@ python "$env:USERPROFILE\.claude\skills\paper-scraper\scripts\doctor.py"
 
 ```text
 请使用 paper-scraper Skill 帮我找关于「<你的主题>」的 ScienceDirect 论文，下载 PDF 到「<目录>」。
-开始前请先按 Skill 要求向我询问完整的检索要求。
+开始前请先按 Skill 要求向我询问完整的检索要求；我不回答之前不要搜索，也不要替我预设关键词或直接使用示例参数。
 ```
 
 ### 示例 1：ScienceDirect 关键词 + PDF 优先

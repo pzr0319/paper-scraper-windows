@@ -476,3 +476,15 @@ class TestChallengeHandling(unittest.TestCase):
         self.assertNotIn('"Page.printToPDF"', src)
         self.assertIn("_PDF_FETCH_EXPR", src)
         self.assertTrue(hasattr(cdp_scraper, "_PDF_FETCH_EXPR"))
+
+    def test_first_use_always_asks_search_requirements(self):
+        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for kw in ("首次安装后第一次使用", "你想查找什么文献", "不得以「测试」",
+                   "不得沿用测试/示例关键词"):
+            self.assertIn(kw, skill)
+        prompt = (REPO_ROOT / "PROMPT_TEMPLATE.md").read_text(encoding="utf-8")
+        self.assertIn("你想查找什么文献", prompt)
+        for name in ("sd_scraper.py", "sd_scraper_en.py",
+                     "informs_scraper.py", "informs_scraper_en.py"):
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("_input_required", src, name)

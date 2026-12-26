@@ -1550,35 +1550,59 @@ Examples:
     return p
 
 
+def _input_required(prompt):
+    """Required input: re-ask on blank so the user always answers what to search for."""
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw:
+            return raw
+        print("  This field is required; please enter a value.")
+
+
+def _input_required_int(prompt):
+    while True:
+        raw = input(f"{prompt}: ").strip()
+        if raw.isdigit():
+            return int(raw)
+        print("  Please enter a number.")
+
+
 def _interactive_mode():
     """Interactive wizard (launched when no arguments are given)."""
     print("=" * 60)
     print("  INFORMS PubsOnLine Paper Scraper v1.0")
     print("=" * 60)
     print()
+    print("[What literature are you looking for?] Please answer the search requirements:")
     print("Search mode:")
     print("  1. Keyword search")
     print("  2. Browse by journal")
     print("  3. Specific volume/issue TOC")
     print("  4. Advanced search (combine criteria)")
     mode_map = {"1": "keyword", "2": "journal", "3": "toc", "4": "advanced"}
-    mode_choice = input("\nChoose (1-4, default 1): ").strip() or "1"
-    mode = mode_map.get(mode_choice, "keyword")
+    while True:
+        mode_choice = input("\nChoose (1-4): ").strip()
+        if mode_choice in mode_map:
+            break
+        print("  Please enter a number between 1 and 4.")
+    mode = mode_map[mode_choice]
 
     query = journal = volume = issue = author = date_range = None
 
-    if mode in ("keyword", "advanced"):
-        query = input("Search keywords (supports AND/OR/NOT): ").strip()
+    if mode == "keyword":
+        query = _input_required("Search keywords / topic (supports AND/OR/NOT)")
+    elif mode == "advanced":
+        query = input("Search keywords / topic (optional, press Enter to skip; supports AND/OR/NOT): ").strip() or None
 
     if mode == "journal":
         print(f"\nJournal codes: {', '.join(JOURNAL_NAMES.keys())}")
-        journal = input("Journal code: ").strip().lower()
+        journal = _input_required("Journal code").lower()
 
     if mode == "toc":
         print(f"\nJournal codes: {', '.join(JOURNAL_NAMES.keys())}")
-        journal = input("Journal code: ").strip().lower()
-        volume  = int(input("Volume number (e.g. 71): ").strip())
-        issue   = int(input("Issue number (e.g. 3): ").strip())
+        journal = _input_required("Journal code").lower()
+        volume  = _input_required_int("Volume number (e.g. 71)")
+        issue   = _input_required_int("Issue number (e.g. 3)")
 
     if mode == "advanced":
         j = input("Restrict to journal code (optional, press Enter to skip): ").strip().lower()
@@ -1587,6 +1611,9 @@ def _interactive_mode():
         author = a or None
         d = input("Year range (e.g. 2020-2024, optional): ").strip()
         date_range = d or None
+        while not any([query, journal, author, date_range]):
+            print("  Advanced search needs at least one criterion (keywords / journal / author / year).")
+            query = _input_required("Search keywords / topic (supports AND/OR/NOT)")
 
     count = int(input("\nMax papers to fetch (default 100): ").strip() or "100")
     if mode in ("keyword", "advanced"):
