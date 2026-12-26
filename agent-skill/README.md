@@ -61,6 +61,8 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
 
 > A newly installed Skill is discovered after restarting the Claude Code session. You can also copy this directory manually to `%USERPROFILE%\.claude\skills\paper-scraper`.
 
+> Prompt templates for installing and using this Skill: [`PROMPT_TEMPLATE.md`](PROMPT_TEMPLATE.md) (Chinese).
+
 ### Workflow
 
 1. **Environment self-check**: the AI first runs
@@ -117,6 +119,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
 agent-skill/
 ├── SKILL.md                     # Agent Skill entry (frontmatter + workflow)
 ├── README.md / README_zh.md     # English / Chinese documentation
+├── PROMPT_TEMPLATE.md           # Prompt templates for installing and using the Skill
 ├── LICENSE
 ├── requirements.txt
 ├── scripts/
