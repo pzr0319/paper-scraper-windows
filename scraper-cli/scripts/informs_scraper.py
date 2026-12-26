@@ -1490,12 +1490,21 @@ class INFORMSScraper:
                     continue
 
                 content = resp.content
-                if content[:4] == b"%PDF" or "pdf" in ct.lower():
-                    with open(filepath, "wb") as f:
-                        f.write(content)
-                    size_kb = len(content) // 1024
-                    print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
-                    success += 1
+                # 只接受真正的 PDF 字节流（%PDF 文件头）；不能仅凭 Content-Type 判定，
+                # 否则登录页/人机验证页（甚至"假 PDF"）会被当成成功下载保存。
+                if content[:4] == b"%PDF":
+                    if len(content) < 10_000:
+                        print(f"  [{idx}/{total}] ✗ PDF 过小（{len(content)} 字节，可能失败）: {title_short}")
+                        fail += 1
+                    else:
+                        with open(filepath, "wb") as f:
+                            f.write(content)
+                        size_kb = len(content) // 1024
+                        print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
+                        success += 1
+                elif "pdf" in ct.lower():
+                    print(f"  [{idx}/{total}] ✗ 响应头声称 PDF 但内容不是 %PDF（可能被拦截/重定向）: {title_short}")
+                    fail += 1
                 elif b"login" in content[:2000].lower() or b"sign in" in content[:2000].lower():
                     print(f"  [{idx}/{total}] ✗ 被重定向到登录页（session 过期）: {title_short}")
                     fail += 1
@@ -1705,7 +1714,18 @@ def _interactive_mode():
     }
 
 
+def _print_manual_verification_notice():
+    """每次运行前提醒：人机验证必须由使用者本人在 Chrome 中手动完成。"""
+    print("=" * 60)
+    print("  使用前提醒：搜索或下载 PDF 时，目标网站可能出现 Cloudflare 人机验证")
+    print("  （如「请稍候…」/「Verify you are human」/ 勾选框 / 图片验证）。")
+    print("  脚本无法自动通过验证，必须由你本人在弹出的 Chrome 窗口里手动完成；")
+    print("  完成后回到终端按 Enter（非交互环境按提示创建 scraper_continue.signal 信号文件）继续。")
+    print("=" * 60)
+
+
 def main():
+    _print_manual_verification_notice()
     # 无参数 → 交互式向导
     if len(sys.argv) == 1:
         cfg = _interactive_mode()

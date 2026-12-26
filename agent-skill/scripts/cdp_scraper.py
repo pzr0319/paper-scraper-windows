@@ -27,6 +27,26 @@ import urllib.parse
 BASE_CDP = "http://127.0.0.1:9222"
 BASE_URL = "https://www.sciencedirect.com"
 
+# 在 PDF 标签页上下文内用浏览器 fetch 读取真实 PDF 字节。
+# 不能用 Page.printToPDF：那只会把 Chrome PDF 查看器界面打印成一页“假 PDF”。
+_PDF_FETCH_EXPR = """
+(async () => {
+  try {
+    const r = await fetch(location.href, {credentials: 'include'});
+    const buf = await r.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return JSON.stringify({ok: true, status: r.status,
+      ct: r.headers.get('content-type') || '',
+      head: Array.from(u8.slice(0, 4)), b64: btoa(bin)});
+  } catch (e) { return JSON.stringify({ok: false, err: String(e)}); }
+})()
+"""
+
 
 # ── 网络环境检测（VPN/代理 优先 → 询问使用者 → 国内直连）──────────────────────
 
@@ -447,7 +467,7 @@ def cdp_search(query, count=25, sort_by="relevance"):
 def _cdp_download_pdf(tab, pii, paper, pdf_dir, idx):
     """在单个标签页中通过 CDP 下载一篇 PDF。
 
-    流程：提取 pdfft 链接 → 打开 PDF viewer → printToPDF
+    流程：提取 pdfft 链接 → 在新标签页打开 PDF 页 → 在标签页内 fetch 取回真实 PDF 字节
     调用前需确保 tab 已打开文章页并等待渲染完毕。
     """
 
@@ -470,74 +490,66 @@ def _cdp_download_pdf(tab, pii, paper, pdf_dir, idx):
     if not pdf_url:
         return False, f"未找到 PDF 链接（可能为非 Elsevier 期刊）"
 
-    # 步骤 3: 在新标签页打开 PDF URL，等待完全加载
+    # 步骤 3: 在新标签页打开 PDF URL，等待跳转到真实 PDF 资产地址
     pdf_tab = _new_tab(pdf_url)
     if not pdf_tab:
         return False, "无法创建 PDF 标签页"
 
-    print(f"    等待 PDF 渲染...")
-    time.sleep(18)
-
-    # 状态辨别：确认标签页最终落地的是 PDF，而不是登录页/人机验证页。
-    # 未登录时 pdfft 会重定向到 HTML 页面，printToPDF 会把该页面打成"假 PDF"。
+    print("    等待 PDF 加载...")
+    final_url = ""
+    page_ct = ""
+    fetch_res = {}
     try:
         cws = _ws_connect(pdf_tab)
-        _cdp_send(cws, "Runtime.evaluate", {
-            "expression": "location.href + '\\n' + (document.contentType || '')",
-            "returnByValue": True,
-        })
-        info_msg = _cdp_recv(cws, timeout_loops=12)
-        cws.close()
-        info_val = info_msg.get("result", {}).get("result", {}).get("value", "") or ""
-        final_url, _, page_ct = info_val.partition("\n")
-        if not ("sciencedirectassets.com" in final_url or "pdf" in page_ct.lower()):
-            _close_tab(pdf_tab["id"])
-            hint = "登录已过期或无下载权限" if "sciencedirect" in final_url else "被重定向"
-            return False, f"落地页非 PDF（{hint}）: {final_url[:100]}"
-    except Exception:
-        pass  # 探测失败不阻断，继续原流程
-
-    # 步骤 4: 短连接 printToPDF
-    try:
-        pws = _ws_connect(pdf_tab)
-        _cdp_send(pws, "Page.enable")
-        time.sleep(0.5)
-        # 排空 enable 响应
-        pws.settimeout(2)
-        for _ in range(3):
+        deadline = time.time() + 40
+        while time.time() < deadline:
             try:
-                pws.recv()
-            except Exception:
-                pass
-
-        _cdp_send(pws, "Page.printToPDF", {
-            "printBackground": True,
-            "paperWidth": 8.27,
-            "paperHeight": 11.69,
-        })
-        pws.settimeout(30)
-        pdf_data = ""
-        for _ in range(15):
-            try:
-                msg = json.loads(pws.recv())
-                if msg.get("id") == 1:
-                    pdf_data = msg.get("result", {}).get("data", "")
+                _cdp_send(cws, "Runtime.evaluate", {
+                    "expression": "location.href + '\\n' + (document.contentType || '')",
+                    "returnByValue": True,
+                })
+                info_msg = _cdp_recv(cws, timeout_loops=8)
+                info_val = info_msg.get("result", {}).get("result", {}).get("value", "") or ""
+                final_url, _, page_ct = info_val.partition("\n")
+                if ("sciencedirectassets.com" in final_url
+                        or final_url.lower().split("?")[0].endswith(".pdf")
+                        or "pdf" in page_ct.lower()):
                     break
             except Exception:
-                break
-        pws.close()
+                pass
+            time.sleep(1.0)
+
+        if not ("sciencedirectassets.com" in final_url
+                or final_url.lower().split("?")[0].endswith(".pdf")
+                or "pdf" in page_ct.lower()):
+            hint = "登录已过期或无下载权限" if "sciencedirect" in final_url else "被重定向"
+            return False, f"落地页非 PDF（{hint}）: {final_url[:100]}"
+
+        # 步骤 4: 在 PDF 标签页上下文内用浏览器 fetch 读取真实 PDF 字节
+        _cdp_send(cws, "Runtime.evaluate", {
+            "expression": _PDF_FETCH_EXPR,
+            "awaitPromise": True,
+            "returnByValue": True,
+        })
+        pdf_msg = _cdp_recv(cws, timeout_loops=120)
+        raw_val = pdf_msg.get("result", {}).get("result", {}).get("value", "") or ""
+        if raw_val:
+            fetch_res = json.loads(raw_val)
     except Exception as e:
-        _close_tab(pdf_tab["id"])
         return False, f"PDF 获取异常: {e}"
+    finally:
+        try:
+            cws.close()
+        except Exception:
+            pass
+        _close_tab(pdf_tab["id"])
 
-    _close_tab(pdf_tab["id"])
+    if not fetch_res.get("ok") or fetch_res.get("head") != [37, 80, 68, 70]:
+        return False, f"浏览器内取回 PDF 失败: {str(fetch_res)[:120]}"
 
-    if not pdf_data:
-        return False, "printToPDF 返回空数据"
-
-    pdf_bytes = base64.b64decode(pdf_data)
-    if len(pdf_bytes) < 10000:
-        return False, f"PDF 太小 ({len(pdf_bytes)} 字节)，可能失败"
+    pdf_bytes = base64.b64decode(fetch_res.get("b64") or "")
+    if pdf_bytes[:4] != b"%PDF" or len(pdf_bytes) < 10000:
+        return False, f"PDF 数据无效 ({len(pdf_bytes)} 字节)，可能失败"
 
     # 保存
     filename = _make_pdf_filename(idx, paper)
@@ -626,7 +638,18 @@ def _save_csv(results, filepath):
 
 # ── 主入口 ──────────────────────────────────────────────────────────────────────
 
+def _print_manual_verification_notice():
+    """每次运行前提醒：人机验证必须由使用者本人在 Chrome 中手动完成。"""
+    print("=" * 60)
+    print("  使用前提醒：搜索或下载 PDF 时，目标网站可能出现 Cloudflare 人机验证")
+    print("  （如「请稍候…」/「Verify you are human」/ 勾选框 / 图片验证）。")
+    print("  脚本无法自动通过验证，必须由你本人在弹出的 Chrome 窗口里手动完成；")
+    print("  完成后回到终端按 Enter（非交互环境按提示创建 scraper_continue.signal 信号文件）继续。")
+    print("=" * 60)
+
+
 def main():
+    _print_manual_verification_notice()
     parser = argparse.ArgumentParser(
         description="ScienceDirect CDP 搜索与 PDF 下载工具 — 通过 Chrome DevTools Protocol 绕过 Cloudflare",
         formatter_class=argparse.RawDescriptionHelpFormatter,

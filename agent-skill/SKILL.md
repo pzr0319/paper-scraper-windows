@@ -21,6 +21,39 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 - 遵守脚本默认限速（请求间隔 2–5 秒），不得调低，不得并发刷取。
 - 仅用于个人学术研究，遵守所在机构与出版商的使用条款。
 
+## 使用前必须提醒：人机验证必须由使用者本人手动完成
+
+**每次使用本 Skill 时，在你开始询问检索要求、运行 `doctor.py` 或执行任何抓取命令之前，必须先向使用者说明下面这条提醒（用中文原样或等价表达）：**
+
+> 提醒：搜索或下载 PDF 时，ScienceDirect / INFORMS 可能会弹出 Cloudflare 人机验证（如「请稍候…」「Verify you are human」、勾选框或图片验证）。脚本和 AI **无法**代替你通过验证——验证必须由你**本人**在弹出的 Chrome 窗口里手动完成；完成验证后回到终端按 Enter（在 AI / 非交互环境中，按脚本提示创建 `%TEMP%\scraper_continue.signal` 信号文件）继续。
+
+- **不得省略**：每次使用都要提醒（即使之前用过、上次没遇到验证、或本次只导出信息表格，也要提醒）。
+- **验证出现时必须停下**：看到人机验证 / CAPTCHA / JS Challenge 页面时，明确请使用者切换到 Chrome 窗口手动完成验证；等使用者确认完成后再继续或重试。
+- **禁止**：声称 AI 或脚本能自动绕过人机验证；在使用者不知情时反复重试或长时间等待（非交互环境每次等待最长 600 秒）；让流程陷入验证循环。
+- 脚本每次启动时也会打印同样的提醒（`使用前提醒：搜索或下载 PDF 时...`），看到后同样要确保使用者已经理解这条提醒。
+
+## 验证循环网络升级：本地 VPN 超过 3 次失败 → 学校/机构 VPN → 探测 → 原始直连
+
+当本机自带的 VPN / 代理无法突破网站的人机验证循环时，按以下顺序升级（**不要一直用同一网络方式重试**）：
+
+1. **计数**：每使用当前网络方式执行一次搜索或 PDF 下载，只要遇到人机验证页 / Cloudflare 拦截 / JS Challenge / 搜索 0 条且被拦截 / 403 / 连续超时，就记 1 次失败。切换网络方式后失败计数重置。
+2. **本地 VPN 最多试 3 次**：使用本机检测到的本地 VPN / 代理（系统代理、`127.0.0.1:7897` 等本地客户端、本机 TUN 网卡）失败**超过 3 次**（即第 4 次失败）后，停止用本地 VPN 重试，进入第 3 步。
+3. **请使用者提供学校 / 机构 VPN**：明确询问使用者：
+   - 学校或机构的 VPN 地址（如 WebVPN 门户 `https://xxx.vpn.xxx.edu.cn/`、机构 HTTP / SOCKS 代理 `http://host:port`、`socks5://host:port`），**或**
+   - 保存 VPN 地址 / 配置的本地**路径**（文件或目录），由你去探测其中有效的 VPN 路径。
+4. **探测有效 VPN 路径**：运行
+   ```bash
+   python "<skill_dir>/scripts/probe_vpn.py" "<候选地址或路径>" --json
+   ```
+   可一次传入多个候选（地址、路径或 `tun`）；脚本逐个探测并返回有效路径与建议参数：
+   - `kind=proxy` 且 `valid=true` → 后续命令加 `--proxy <代理地址>`（INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量）。
+   - `kind=tun` 且 `valid=true` → 本机已有 VPN 虚拟网卡，后续命令加 `--network vpn`（INFORMS 直接运行）。
+   - `kind=webvpn` 门户可达但需要登录 → 请使用者在 Chrome 打开该门户登录机构账号后再重试；它不是 HTTP 代理，不能直接当 `--proxy` 用。
+5. **全部无效 → 回退本地原始直连（不使用 VPN）**：如果所有候选路径都探测无效，或使用者无法提供任何学校 / 机构 VPN，则改用本机没有 VPN 时最原始的直连网络进行操作：
+   - ScienceDirect：命令加 `--network direct`，并确保未设置 `HTTPS_PROXY` / `HTTP_PROXY`（必要时先清空环境变量）。
+   - INFORMS：清空 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量后直接运行。
+   - 直连仍被拦截时，如实告知使用者并保留信息表格，不要继续无限重试或陷入验证循环。
+
 ## 路径约定
 
 - `<skill_dir>` = 本 `SKILL.md` 所在目录（抓取脚本与 `doctor.py` / `setup_env.py` 位于其下的 `scripts/` 子目录，另有 `references/`、`docs/`、`tests/`）。
@@ -51,7 +84,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 
 ## 步骤 1：在对话中询问使用者（必须）
 
-**在开始任何搜索或执行任何抓取脚本之前，必须先向使用者询问「文献查找要求」。** 至少确认：
+**在开始任何搜索或执行任何抓取脚本之前，必须先完成上方「使用前必须提醒」（说明人机验证必须由使用者本人手动完成），再向使用者询问「文献查找要求」。** 至少确认：
 
 1. **检索主题 / 关键词或检索式** —— 必须由使用者提供；**不得替使用者预设、沿用示例或默认关键词**（如不得默认用 "machine learning" / "digital transformation"）
 2. 平台、检索模式、数量、排序标准、年份范围、文章类型、是否仅开放获取等（见下表）
@@ -76,7 +109,7 @@ description: 使用机构账号在 ScienceDirect 或 INFORMS PubsOnLine 搜索�
 | 1 | 平台 | ScienceDirect 或 INFORMS PubsOnLine | 决定使用哪组脚本与参数 |
 | 2 | 登录状态 | — | 是否已在**本机 Chrome** 登录机构账号；未登录先引导登录 |
 | 3 | Cookie 来源 | ScienceDirect：browser_cookie3 读 Chrome 磁盘；INFORMS：`--chrome-login` | 已登录自动读取；失败可 CDP 提取（需要 Playwright）、Cookie JSON 文件或先登录 Chrome。若使用者选择「游客」：INFORMS 不传 Cookie 参数；ScienceDirect 不能靠省略参数，见步骤 2 说明 |
-| 4 | 网络环境 | 自动检测到的 VPN / 代理 | 询问是否有本地代理地址（如 `http://127.0.0.1:7897`）、VPN TUN 模式，还是国内直连；INFORMS 只认代理环境变量（`HTTPS_PROXY`/`HTTP_PROXY`）或 VPN TUN，不读系统代理 |
+| 4 | 网络环境 | 自动检测到的 VPN / 代理 | 先使用本机检测到的 VPN / 代理（失败超过 3 次后按「验证循环网络升级」请使用者提供学校 / 机构 VPN 地址或路径并探测，全部无效则改用 `--network direct`）；INFORMS 只认代理环境变量（`HTTPS_PROXY`/`HTTP_PROXY`）或 VPN TUN，不读系统代理 |
 | 5 | 搜索条件 | — | **必须先问**：搜索模式（关键词 / 期刊 / 作者 / ISSN 等）、**关键词或检索主题（必须由使用者回答，不得预设）**、数量 `-n`（SD 默认 50，INFORMS 默认 100）、**排序标准**（相关度 `relevance` / 最新优先 `date` / 最早优先 `date-asc`；ScienceDirect 不支持 `date-asc`，需说明并请使用者改选）、年份范围、文章类型、是否仅开放获取 |
 | 6 | 下载优先级 | PDF 优先，失败回退信息表格 | 可选仅信息表格或仅 PDF；ScienceDirect 用 `--priority`，INFORMS 用是否加 `--download-pdf` |
 | 7 | 信息表格格式 | `xlsx`（INFORMS 默认 `csv`） | ScienceDirect：`xlsx` / `csv` / `json` / `all`；INFORMS：`csv` / `json` / `xlsx` |
@@ -205,6 +238,10 @@ INFORMS 注意事项：
 - 拿到 PDF：PDF 篇数 + PDF 目录（`<输出目录>/pdfs/`）。
 - 仅信息表格：明确说明未下载到 PDF（附脚本给出的原因，如未登录、无权限、Cloudflare 风控、无下载按钮等），并给出信息表格路径。
 - 同时报告 `输出目录：` / `Output directory:`、`PDF 目录：` / `PDF directory:`、`信息表格：` / `Info table:`。
+- **单篇自动下载 3 次失败 → 手动下载并继续下一篇（必须每次都说清楚）**：每篇论文自动最多尝试 3 次（含策略A直连；失败后最多再尝试 2 次浏览器内获取）。3 次都失败时，脚本会**在 Chrome 新标签页打开该论文的 PDF 页面供使用者手动下载**，然后**不等待、继续处理下一篇**。
+  - **每出现一篇这种情况，都必须先用清楚的话告诉使用者**，例如：「第 X 篇《标题》自动下载失败，我已在 Chrome 新标签页打开它的 PDF 页面，请你手动下载并保存到 `<输出目录>/pdfs/`；我先继续处理下一篇。」
+  - 不要停下来等待使用者手动保存；按同样的步骤依次处理后续每一篇。
+  - 全部结束后，按结尾汇总里的 `需手动下载: N` 与论文清单，再集中列出哪些论文需要手动保存（手动下载的 PDF 不计入脚本的「成功」数）。
 
 ### INFORMS 输出
 
@@ -218,7 +255,7 @@ INFORMS **没有** `完成！成果类型：` / `Done! Outcome:` 总结行，也
 ### 失败原因翻译与建议
 
 - `HTTP 401` / `HTTP 403` / 无下载权限 / 被重定向到登录页 → 机构登录过期或无订阅权限 → 请使用者重新登录（ScienceDirect：`--open-browser-login` 附在完整抓取命令上，或 `--login-only`；INFORMS：`--chrome-login` 配合 `-m`/`-q`）后重试。
-- `Cloudflare` / 人机验证 / JS Challenge → 换用 VPN 或代理（ScienceDirect：`--proxy` 或系统代理 / VPN TUN；INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量或使用 VPN TUN，见 `references/troubleshooting.md` 第 7 节）后重试；ScienceDirect 会自动降级到 CDP 搜索。
+- `Cloudflare` / 人机验证 / JS Challenge → **先暂停并请使用者本人在 Chrome 窗口中手动完成人机验证**（见上方「使用前必须提醒」；AI 不能代替完成），同时可换用 VPN 或代理（ScienceDirect：`--proxy` 或系统代理 / VPN TUN；INFORMS：设置 `HTTPS_PROXY` / `HTTP_PROXY` 环境变量或使用 VPN TUN，见 `references/troubleshooting.md` 第 7 节）后重试；ScienceDirect 会自动降级到 CDP 搜索。**若使用本机 VPN 失败超过 3 次，按上方「验证循环网络升级」请使用者提供学校 / 机构 VPN 地址或路径并用 `probe_vpn.py` 探测，全部无效则改用 `--network direct` 原始直连**；直连仍失败时停止重试并如实告知使用者，不要陷入验证循环。
 - 无下载按钮 / PDF 下载失败 / 未检测到有效 PDF → 文章可能无 PDF 权限或按钮不可用；信息表格仍可使用，可更换登录方式或网络重试。
 - 搜索返回 0 条 → 关键词过窄、网络被拦或未登录；放宽条件或改用代理。
 

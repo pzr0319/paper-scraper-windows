@@ -227,3 +227,252 @@ class TestSorting(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cdp_scraper.cdp_search("test", 1, sort_by="date-asc"), [])
 
+
+class TestManualVerificationNotice(unittest.TestCase):
+    def test_skill_mandates_pre_use_manual_verification_reminder(self):
+        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for kw in ("使用前必须提醒", "每次使用", "必须由你", "手动完成",
+                   "人机验证", "不得省略", "验证循环"):
+            self.assertIn(kw, text)
+
+    def test_readmes_carry_manual_verification_notice(self):
+        zh = (REPO_ROOT / "README_zh.md").read_text(encoding="utf-8")
+        en = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        for kw in ("使用前提醒", "人机验证", "你本人", "手动完成"):
+            self.assertIn(kw, zh)
+        for kw in ("Before You Start", "human verification", "yourself", "manually"):
+            self.assertIn(kw, en)
+        cli = REPO_ROOT.parent / "scraper-cli"
+        if (cli / "README_zh.md").exists():
+            zh_cli = (cli / "README_zh.md").read_text(encoding="utf-8")
+            en_cli = (cli / "README.md").read_text(encoding="utf-8")
+            for kw in ("使用前提醒", "人机验证", "你本人", "手动完成"):
+                self.assertIn(kw, zh_cli)
+            for kw in ("Before You Start", "human verification", "yourself", "manually"):
+                self.assertIn(kw, en_cli)
+
+    def test_troubleshooting_explains_manual_verification(self):
+        text = (REPO_ROOT / "references" / "troubleshooting.md").read_text(encoding="utf-8")
+        self.assertIn("人机验证必须由使用者本人手动完成", text)
+
+    def test_scraper_scripts_print_manual_verification_notice(self):
+        import cdp_scraper
+        import informs_scraper
+        import informs_scraper_en
+        import sd_scraper
+        import sd_scraper_en
+        checks = [
+            (sd_scraper, "人机验证"),
+            (sd_scraper_en, "human verification"),
+            (informs_scraper, "人机验证"),
+            (informs_scraper_en, "human verification"),
+            (cdp_scraper, "人机验证"),
+        ]
+        for mod, kw in checks:
+            self.assertTrue(hasattr(mod, "_print_manual_verification_notice"), mod.__name__)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                mod._print_manual_verification_notice()
+            out = buf.getvalue()
+            self.assertIn(kw, out, mod.__name__)
+            self.assertIn("Chrome", out, mod.__name__)
+
+    def test_scraper_cli_scripts_in_sync(self):
+        cli = REPO_ROOT.parent / "scraper-cli" / "scripts"
+        if not cli.exists():
+            self.skipTest("scraper-cli not present")
+        for name in ("sd_scraper.py", "sd_scraper_en.py", "informs_scraper.py",
+                     "informs_scraper_en.py", "cdp_scraper.py", "probe_vpn.py"):
+            self.assertEqual((SCRIPTS_DIR / name).read_text(encoding="utf-8"),
+                             (cli / name).read_text(encoding="utf-8"), name)
+
+
+class TestVpnEscalation(unittest.TestCase):
+    def test_skill_documents_vpn_escalation_after_three_failures(self):
+        text = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for kw in ("超过 3 次", "probe_vpn.py", "学校", "机构", "--network direct",
+                   "全部无效", "原始直连"):
+            self.assertIn(kw, text)
+
+    def test_docs_mention_probe_vpn(self):
+        for name in ("README_zh.md", "README.md", "references/troubleshooting.md"):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("probe_vpn.py", text, name)
+
+    def test_classify_candidates(self):
+        import probe_vpn
+        self.assertEqual(probe_vpn.classify_candidate("http://127.0.0.1:7897"), "proxy")
+        self.assertEqual(probe_vpn.classify_candidate("socks5://10.0.0.2:1080"), "proxy")
+        self.assertEqual(probe_vpn.classify_candidate("proxy.school.edu.cn:8080"), "proxy")
+        self.assertEqual(
+            probe_vpn.classify_candidate("https://lib-scau-edu-cn-s.vpn.scau.edu.cn/"),
+            "webvpn")
+        self.assertEqual(probe_vpn.classify_candidate("tun"), "tun")
+
+    def test_extract_candidates_from_file_and_dir(self):
+        import probe_vpn
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "vpn.txt"
+            p.write_text(
+                "# school vpn\nproxy=http://proxy.school.edu.cn:8080\n"
+                "https://lib.vpn.school.edu.cn/\nremote vpn.school.edu.cn 1194\n",
+                encoding="utf-8")
+            got = probe_vpn.extract_candidates_from_path(str(p))
+            self.assertIn("http://proxy.school.edu.cn:8080", got)
+            self.assertIn("https://lib.vpn.school.edu.cn/", got)
+            self.assertIn("vpn.school.edu.cn:1194", got)
+            got_dir = probe_vpn.extract_candidates([d])
+            self.assertIn("http://proxy.school.edu.cn:8080", got_dir)
+
+    def test_probe_proxy_success_challenge_and_error(self):
+        import probe_vpn
+
+        class Resp:
+            def __init__(self, status, text="", headers=None):
+                self.status_code = status
+                self.text = text
+                self.headers = headers or {}
+
+        ok = probe_vpn.probe_proxy(
+            "127.0.0.1:7897",
+            fetcher=lambda *a, **k: Resp(200, "<html>ScienceDirect</html>"))
+        self.assertTrue(ok["valid"])
+        self.assertIn("--proxy http://127.0.0.1:7897", ok["suggestion"])
+
+        blocked = probe_vpn.probe_proxy(
+            "http://127.0.0.1:7897",
+            fetcher=lambda *a, **k: Resp(403, "Just a moment... challenge-platform"))
+        self.assertFalse(blocked["valid"])
+        self.assertEqual(blocked["status"], "blocked")
+
+        def boom(*a, **k):
+            raise OSError("refused")
+
+        down = probe_vpn.probe_proxy("http://127.0.0.1:7897", fetcher=boom)
+        self.assertFalse(down["valid"])
+        self.assertEqual(down["status"], "unreachable")
+
+    def test_probe_vpn_portal_login_and_report(self):
+        import probe_vpn
+
+        class Resp:
+            def __init__(self, status, text="", url=""):
+                self.status_code = status
+                self.text = text
+                self.headers = {}
+                self.url = url
+
+        def portal_fetcher(url, proxy=None, timeout=15):
+            return Resp(200, "<title>Loading...</title>",
+                        "https://vpn.school.edu.cn/portal/shortcut.html")
+
+        res = probe_vpn.probe_vpn_portal(
+            "https://lib-scau-edu-cn-s.vpn.scau.edu.cn/", fetcher=portal_fetcher)
+        self.assertTrue(res["reachable"])
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["status"], "portal_login")
+        report = probe_vpn.format_report([res])
+        self.assertIn("所有候选路径均无效", report)
+        self.assertIn("--network direct", report)
+
+    def test_probe_tun_and_candidate_dispatch(self):
+        import probe_vpn
+        res = probe_vpn.probe_candidate(
+            "tun", tun_detector=lambda: "Wintun Userspace Tunnel")
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["suggestion"], "--network vpn")
+        res2 = probe_vpn.probe_candidate("tun", tun_detector=lambda: None)
+        self.assertFalse(res2["valid"])
+        self.assertEqual(res2["status"], "no_adapter")
+
+
+class TestChallengeHandling(unittest.TestCase):
+    class _Page:
+        def __init__(self, title="", body="",
+                     url="https://www.sciencedirect.com/science/article/pii/X"):
+            self._title = title
+            self._body = body
+            self.url = url
+
+        def title(self):
+            return self._title
+
+        def query_selector(self, sel):
+            return True
+
+        def inner_text(self, sel):
+            return self._body
+
+    def test_page_access_state_classifies_challenge_blocked_login_ok(self):
+        import sd_scraper
+        cls = sd_scraper.ScienceDirectScraper
+        self.assertEqual(cls._page_access_state(
+            self._Page("请稍候…", "Checking your browser")), "challenge")
+        self.assertEqual(cls._page_access_state(
+            self._Page("ScienceDirect",
+                       "There was a problem providing the content you requested")), "blocked")
+        self.assertEqual(cls._page_access_state(
+            self._Page("Sign in", "Sign in", url="https://id.elsevier.com/login")), "login")
+        self.assertEqual(cls._page_access_state(
+            self._Page("Article", "Full text article")), "ok")
+
+    def test_manual_verification_waits_and_detects_pass(self):
+        import sd_scraper
+
+        class P:
+            def __init__(self):
+                self.passed = False
+                self.url = "https://www.sciencedirect.com/science/article/pii/X"
+
+            def title(self):
+                return "Article" if self.passed else "请稍候…"
+
+            def query_selector(self, sel):
+                return True
+
+            def inner_text(self, sel):
+                return "Full text" if self.passed else "Checking your browser"
+
+        p = P()
+        scraper = object.__new__(sd_scraper.ScienceDirectScraper)
+
+        def fake_wait(prompt_lines, timeout_seconds=600):
+            p.passed = True
+
+        with mock.patch.object(sd_scraper, "_wait_for_user", side_effect=fake_wait) as mw, \
+             mock.patch("sd_scraper.time.sleep", lambda s: None):
+            state = scraper._wait_manual_verification(p, "test")
+        self.assertEqual(state, "ok")
+        mw.assert_called_once()
+
+    def test_noninteractive_detection_with_devnull(self):
+        code = ("import sys; sys.path.insert(0, r'%s'); import sd_scraper; "
+                "print(sd_scraper._is_interactive_stdin())" % str(SCRIPTS_DIR))
+        proc = subprocess.run([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.stdout.strip().lower(), "false")
+
+    def test_retry_manual_download_documented_and_implemented(self):
+        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("每篇论文自动最多尝试 3 次", skill)
+        self.assertIn("需手动下载", skill)
+        self.assertIn("每出现一篇这种情况，都必须先用清楚的话告诉使用者", skill)
+        self.assertIn("继续处理下一篇", skill)
+        for name in ("sd_scraper.py", "sd_scraper_en.py"):
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn("max_attempts = 3", src, name)
+            self.assertIn("_open_pdf_for_manual_download", src, name)
+            self.assertIn("需手动下载", src) if name == "sd_scraper.py" else self.assertIn("Manual: {manual}", src)
+
+    def test_informs_only_accepts_real_pdf_bytes(self):
+        for name in ("informs_scraper.py", "informs_scraper_en.py"):
+            src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
+            self.assertIn('content[:4] == b"%PDF"', src, name)
+            self.assertNotIn('content[:4] == b"%PDF" or "pdf" in ct.lower()', src, name)
+
+    def test_fake_printtopdf_removed_from_science_direct_flows(self):
+        import cdp_scraper
+        src = (SCRIPTS_DIR / "cdp_scraper.py").read_text(encoding="utf-8")
+        self.assertNotIn('"Page.printToPDF"', src)
+        self.assertIn("_PDF_FETCH_EXPR", src)
+        self.assertTrue(hasattr(cdp_scraper, "_PDF_FETCH_EXPR"))

@@ -202,6 +202,8 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
 
 ## 6. Cloudflare 风控 / 人机验证
 
+> **重要：人机验证必须由使用者本人手动完成。** 脚本与 AI 无法代替通过 Cloudflare / CAPTCHA 人机验证，也不会自动绕过。每次使用前先提醒使用者；遇到验证页面时请停下来，请使用者在弹出的 Chrome 窗口里手动完成（勾选 / 图片验证），再按提示继续（终端按 Enter；AI / 非交互环境创建 `%TEMP%\scraper_continue.signal` 信号文件）。若验证反复出现或长时间无法通过，停止重试并检查登录状态与网络，不要陷入验证循环。
+
 症状：
 
 - 搜索返回 0 条，脚本提示 `TLS 指纹搜索返回 0 条结果（可能被 Cloudflare JS Challenge 拦截）`。
@@ -218,8 +220,9 @@ Playwright 是 `doctor.py` 中的**可选依赖**，描述为「Chrome 策略A/�
    python "<skill_dir>/scripts/cdp_scraper.py" "machine learning" 10 --download-pdfs -o "D:/papers"
    ```
 4. 不要并发请求或调低延迟；脚本默认 2–5 秒随机延迟，请保持。
-5. 若页面要求人机验证，请使用者在真实 Chrome 中手动完成验证后再继续。
-6. 若仍失败，稍后再试，或请使用者手动打开文章页确认是否需要登录。
+5. 若页面要求人机验证，**必须由使用者在真实 Chrome 中手动完成验证**（AI / 脚本不能代替，也不能自动绕过）；完成后再继续。若验证反复出现或迟迟无法通过，停止重试并告知使用者，不要让流程陷入验证循环。
+6. **本机 VPN / 代理失败超过 3 次**：停止用同一方式重试，请使用者提供学校 / 机构 VPN 地址或保存地址的本地路径，运行 `python "<skill_dir>/scripts/probe_vpn.py" "<候选地址或路径>"` 探测有效路径（见第 7 节与 `SKILL.md`「验证循环网络升级」）；所有路径全部无效时回退本地原始直连（ScienceDirect `--network direct`，INFORMS 清空代理环境变量）。
+7. 若仍失败，稍后再试，或请使用者手动打开文章页确认是否需要登录。
 
 ---
 
@@ -244,6 +247,18 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
 - 代理地址要包含 `http://`（不写时脚本会自动补 `http://`）；端口以使用者本地代理软件设置为准，不要猜测。
 - 使用前先用 `python "<skill_dir>/scripts/doctor.py"` 查看 `[INFO] 网络：...` 是否识别正确。
 - 若代理软件需要认证，请使用者在本机自行传入含认证信息的地址，不要把带密码的地址粘贴到对话、文档或公开日志中。
+
+### 本机 VPN 失败超过 3 次：学校 / 机构 VPN 探测与原始直连回退
+
+- 本机 VPN / 代理无法突破验证循环且失败**超过 3 次**后，不要继续用同一网络方式重试：请使用者提供学校或机构 VPN 地址（WebVPN 门户 URL、机构 HTTP/SOCKS 代理）或保存地址 / 配置的本地路径，然后探测：
+  ```bash
+  python "<skill_dir>/scripts/probe_vpn.py" "<候选地址或路径>" --json
+  ```
+  候选可以是代理地址、WebVPN 网址、`tun`，或包含这些地址的本地文件 / 目录；脚本会逐个探测并返回 `valid` 与建议参数。
+- `kind=proxy` 且 `valid=true` → 使用 `--proxy <地址>`（INFORMS 设置 `HTTPS_PROXY` / `HTTP_PROXY`）。
+- `kind=tun` 且 `valid=true` → 本机已有 VPN 虚拟网卡，使用 `--network vpn`（INFORMS 直接运行）。
+- `kind=webvpn` 门户可达但需要登录 → 请使用者先在 Chrome 打开门户登录机构账号；该网址不是 HTTP 代理，不能直接传给 `--proxy`。
+- **所有路径全部无效（或使用者无法提供）→ 回退到本地没有 VPN 时最原始的直连网络**：ScienceDirect 加 `--network direct` 并确认未设置 `HTTPS_PROXY` / `HTTP_PROXY`；INFORMS 清空代理环境变量后直接运行。直连仍失败时停止重试并如实告知使用者，保留信息表格。
 - **INFORMS 脚本没有 `--proxy` / `--network` 参数**：其 `curl_cffi` Session 未显式设置代理，只会读取代理环境变量（`HTTPS_PROXY` / `HTTP_PROXY`）或走 VPN TUN；**不会读取 Windows / macOS 系统代理**——`doctor.py` 检测到的「Windows 系统代理」/「macOS 系统代理」不会自动作用于 INFORMS，除非把同一地址导出为环境变量。需要代理时，在运行命令的**同一个终端**里设置环境变量：
 
   Git Bash：
@@ -264,6 +279,8 @@ ScienceDirect（`sd_scraper.py` / `sd_scraper_en.py`）支持：
 ---
 
 ## 8. 只拿到信息表格，没有 PDF 怎么办
+
+> 每篇论文自动最多尝试 3 次；3 次都失败时脚本会在 Chrome 新标签页打开该论文的 PDF 页面供使用者手动下载，并继续处理下一篇（结尾 `需手动下载: N`），不会阻塞整批任务。
 
 两个平台的默认行为不同：
 

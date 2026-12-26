@@ -1426,12 +1426,21 @@ class INFORMSScraper:
                     continue
 
                 content = resp.content
-                if content[:4] == b"%PDF" or "pdf" in ct.lower():
-                    with open(filepath, "wb") as f:
-                        f.write(content)
-                    size_kb = len(content) // 1024
-                    print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
-                    success += 1
+                # Only accept real PDF bytes (%PDF header); never trust Content-Type alone,
+                # otherwise login/challenge pages ("fake PDFs") would be saved as success.
+                if content[:4] == b"%PDF":
+                    if len(content) < 10_000:
+                        print(f"  [{idx}/{total}] ✗ PDF too small ({len(content)} bytes, likely failed): {title_short}")
+                        fail += 1
+                    else:
+                        with open(filepath, "wb") as f:
+                            f.write(content)
+                        size_kb = len(content) // 1024
+                        print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
+                        success += 1
+                elif "pdf" in ct.lower():
+                    print(f"  [{idx}/{total}] ✗ Content-Type says PDF but body is not %PDF (blocked/redirected): {title_short}")
+                    fail += 1
                 elif b"login" in content[:2000].lower() or b"sign in" in content[:2000].lower():
                     print(f"  [{idx}/{total}] ✗ Redirected to login page (session expired): {title_short}")
                     fail += 1
@@ -1631,7 +1640,19 @@ def _interactive_mode():
     }
 
 
+def _print_manual_verification_notice():
+    """Remind before every run: human verification must be completed manually by the user."""
+    print("=" * 60)
+    print("  Before you start: ScienceDirect / INFORMS may show a Cloudflare human verification page")
+    print("  (e.g. 'Just a moment...', 'Verify you are human', a checkbox or an image challenge).")
+    print("  The script cannot pass it automatically - you must complete it yourself")
+    print("  in the opened Chrome window. Then press Enter in the terminal (or, in a non-interactive")
+    print("  environment, create the scraper_continue.signal file as prompted) to continue.")
+    print("=" * 60)
+
+
 def main():
+    _print_manual_verification_notice()
     if len(sys.argv) == 1:
         cfg = _interactive_mode()
     else:

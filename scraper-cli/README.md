@@ -27,11 +27,23 @@ This repository contains two parallel deliverables of the same project, each in 
 - **`agent-skill/` (the Agent Skill built later)** — an Agent Skill layer on top of scraper-cli. It lets local, interactive AI tools (such as Claude Code) drive those scripts in natural language: first run `doctor.py` to check dependencies / scripts / Chrome / cookies / network, then ask the user about platform, login status, cookie source, network, search criteria, download priority, table format, output directory and filename in chat, turn the answers into a command, and report whether PDFs or only an info table were obtained. It relies on the scraper-cli core scripts and bundles a self-contained copy installable as `~/.claude/skills/paper-scraper`; **only local AI tools that can execute local commands are supported — Claude web / mobile apps are not supported**.
 - **How they relate**: `scraper-cli` is the core scraping implementation; `agent-skill` is the natural-language AI entry point for the same scraping scripts. The scraping logic is the same — the difference is the interaction (CLI flags vs conversational questions). Use `scraper-cli/` for direct commands or scripting; use [`agent-skill/`](../agent-skill/README.md) to find papers and download PDFs in natural language with a local AI tool like Claude Code.
 
+## ⚠️ Before You Start: Human Verification Must Be Done Manually by You
+
+**Please read before every use**: during search or PDF download, ScienceDirect / INFORMS may show a Cloudflare human verification page (e.g. "Just a moment…", "Verify you are human", a checkbox or an image challenge).
+
+- The scripts and the AI **cannot** pass verification for you and **will not** bypass human verification automatically.
+- You must complete verification **yourself** in the opened Chrome window; then press Enter in the terminal.
+- In an AI / non-interactive environment the script pauses and waits for the signal file `%TEMP%\scraper_continue.signal` (create it as prompted) before continuing, up to 600 seconds.
+- If verification keeps appearing or cannot be passed, stop and check your institutional login and school VPN / proxy instead of retrying in a loop.
+- Every script prints this reminder at startup; when used through the Agent Skill, the AI tool must also tell you this reminder before every use.
+
+---
+
 ## Supported Platforms
 
 | Script | Platform | PDF Download |
 |--------|----------|--------------|
-| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | Chrome download (direct-first) → CDP `printToPDF` → DevTools capture |
+| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com) (Elsevier) | Chrome download (direct-first) → in-browser fetch of real PDF bytes → DevTools capture |
 | `scripts/informs_scraper.py` / `scripts/informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Direct HTTP with session cookie |
 
 Files ending in `_en.py` are full English-interface versions; the others are Chinese-interface versions. Logic is essentially the same (the English ScienceDirect version has no `download_pdfs` main method, so its fallback chain has one fewer step — see below).
@@ -43,6 +55,7 @@ Files ending in `_en.py` are full English-interface versions; the others are Chi
 | `scripts/cdp_scraper.py` | CDP search + PDF download (self-contained, recommended for mainland China users) |
 | `scripts/cdp_search.py` | Lightweight CDP search only (no PDF download) |
 | `scripts/extract_cookies_cdp.py` | Launch Chrome in debug mode + extract cookies via CDP |
+| `scripts/probe_vpn.py` | Probe whether school/institution VPN paths are valid (used after >3 verification-loop failures) |
 
 ---
 
@@ -52,8 +65,8 @@ Files ending in `_en.py` are full English-interface versions; the others are Chi
 |-------|-----------|----------------------|---------|
 | **Cookie** | `browser_cookie3` reads Chrome cookies from disk | CDP real Chrome extraction (incl. session cookies) → manual cookie file / guest | `browser_cookie3` not installed or returns empty (interactive mode asks the user for the next step) |
 | **Search** | `curl_cffi` TLS fingerprint emulation | CDP real Chrome window (bypasses Cloudflare JS Challenge) | Search returns 0 results |
-| **PDF Download** | ① `download_pdfs_via_chrome` (Strategy A `pdf_url` direct first) | ② `download_pdfs` → ③ CDP `printToPDF` → ④ DevTools capture → info table fallback if all fail | Previous method got 0 successes or raised an exception |
-| **Response Status** | Classify by HTTP status / headers / body | Distinguish Cloudflare challenge, 403/429, login page, fake PDFs | Every HTTP response and before `printToPDF` |
+| **PDF Download** | ① `download_pdfs_via_chrome` (Strategy A `pdf_url` direct first) | ② `download_pdfs` → ③ CDP in-browser fetch of real PDF bytes → ④ DevTools capture → info table fallback if all fail | Previous method got 0 successes or raised an exception |
+| **Response Status** | Classify by HTTP status / headers / body | Distinguish Cloudflare challenge, 403/429, login page, fake PDFs | Every HTTP response and before saving a PDF |
 | **Network** | Interactive ask first (auto-detect only a default suggestion); `--proxy` / `--network` explicit choice wins | Non-interactive: auto-detect VPN/proxy (preferred) → domestic direct | Every run |
 | **Download Priority** | Interactive ask / `--priority` (**user priority always wins**) | Non-interactive default: PDF first with info-table fallback | Every run |
 | **Info Table Format** | Interactive ask / `--format` | Non-interactive default `xlsx` | Every run |
@@ -293,12 +306,13 @@ The final conclusion is printed at startup, e.g.:
 - TUN virtual adapter → system routing already goes through the VPN; no extra flags needed
 - Domestic direct → no proxy parameters injected
 - Priority: **explicit user choice > interactive confirmation > auto-detected VPN/proxy (non-interactive) > domestic direct**
+- **Verification loop / network escalation**: when the local VPN / proxy fails more than 3 times, ask the user for the school/institution VPN address or a local path, and probe valid VPN paths with `scripts/probe_vpn.py "<candidate or path>"`; if every path is invalid, fall back to the local original direct connection without VPN (ScienceDirect `--network direct`; INFORMS with `HTTPS_PROXY` / `HTTP_PROXY` cleared)
 
 ---
 
 ## Response Status Discrimination
 
-To avoid mistaking login pages, challenge pages, or "fake PDFs" for successful downloads, every HTTP response and every CDP `printToPDF` is validated:
+To avoid mistaking login pages, challenge pages, or "fake PDFs" for successful downloads, every HTTP response and every PDF save is validated (only content starting with `%PDF` is accepted as a real PDF):
 
 | Signal | Conclusion / Message |
 |--------|----------------------|
@@ -311,7 +325,7 @@ To avoid mistaking login pages, challenge pages, or "fake PDFs" for successful d
 | `text/html` or body starts with `<!DOCTYPE`/`<html` (incl. sign in/login/captcha) | Login/challenge page (HTML), not PDF |
 | Other | Response is not PDF (prints actual Content-Type) |
 
-- **Before CDP `printToPDF`**: checks the tab's final `location.href` and `document.contentType`; must land on `sciencedirectassets.com` or have a PDF content type, otherwise fails — preventing the login page from being rendered into a "fake PDF"
+- **Before the in-browser fetch**: checks the PDF tab's final `location.href`; it must land on `sciencedirectassets.com` or `.pdf`. Then raw PDF bytes are fetched inside that tab (validating the `%PDF` header). `Page.printToPDF` is no longer used — it only printed the Chrome PDF viewer UI as a one-page "fake PDF"
 - **DevTools capture**: failure notes include the actual HTTP status code / URL
 - **Search token fetching**: distinguishes "blocked by Cloudflare challenge" from ordinary HTTP failure / searchToken missing
 
@@ -329,7 +343,7 @@ Chinese version sd_scraper.py:
   ② download_pdfs (main method)
       CDP loads article page → clicks View PDF → captures popup URL → curl_cffi direct
   ③ cdp_download_pdfs (pure CDP)
-      Ensures logged-in debug Chrome → opens each paper → printToPDF (requires cdp_scraper.py)
+      Ensures logged-in debug Chrome → opens each paper's PDF tab → fetches real PDF bytes inside the tab (requires cdp_scraper.py)
   ④ download_pdfs_devtools (websocket-client)
       Captures PDF response bytes via CDP Network/Fetch events
 
@@ -338,6 +352,7 @@ English version sd_scraper_en.py:
 ```
 
 - Moves to the next step only when the previous one returns **0 successes** (or raises); already-existing valid PDFs count as successes so re-runs don't cascade through every method
+- **Up to 3 automatic attempts per paper**: if all 3 fail, the script opens that paper's PDF page in a new Chrome tab for manual download and **continues with the next paper without waiting**, printing clear instructions to save it into `pdfs/`; at the end it lists `Manual: N` and the affected papers (when used through the Agent Skill, the AI must explain this to the user every time it happens)
 - Debug Chrome uniformly uses `%TEMP%\chrome_dbg_profile` (prepared by `_prepare_debug_profile()` copying the default Chrome Profile's Cookies / Preferences / History / Local Storage / IndexedDB, preserving institutional login), debug port 9222
 
 ```bash
@@ -368,7 +383,7 @@ python scripts/cdp_search.py "machine learning" 10
 `scripts/cdp_scraper.py` features:
 - Bypasses Cloudflare JS Challenge via a real Chrome window
 - `_DOM_EXTRACT_JS` extracts title/author/journal/year/PII/DOI from the DOM
-- PDF captured via `Page.printToPDF` (with landing-page validation to prevent "fake PDFs")
+- PDF captured by fetching raw bytes inside the PDF tab (validates the `%PDF` header; prevents "fake PDFs")
 - Auto-detects proxy (VPN/proxy preferred, registry checks `ProxyEnable`, supports TUN adapter detection)
 - Defaults output to the current directory at launch (`-o` overrides)
 

@@ -27,11 +27,23 @@
 - **`agent-skill/`（第二次做成的 Agent Skill）** —— 在 scraper-cli 之上增加的 Agent Skill 层。它让本地、可交互的 AI 工具（如 Claude Code）用自然语言驱动上述脚本：先运行 `doctor.py` 检查依赖 / 脚本 / Chrome / Cookie / 网络，再在对话中逐项询问使用者（平台、登录状态、Cookie 来源、网络环境、搜索条件、下载优先级、表格格式、保存目录、文件名），把回答转成命令执行，最后汇报拿到 PDF 还是仅信息表格。它依赖 scraper-cli 的核心抓取脚本，并自带一份副本，可单独安装到 `~/.claude/skills/paper-scraper`；**仅支持本地可执行命令的 AI 工具，不支持 Claude 网页端 / 手机端**。
 - **两者的关系**：`scraper-cli` 是抓取能力的核心实现，`agent-skill` 是同一套抓取脚本的 AI 自然语言入口；核心抓取逻辑相同，区别在于交互方式（命令行参数 vs 对话式询问）。只想直接敲命令或集成脚本 → 用 `scraper-cli/`；想在 Claude Code 等本地 AI 工具里用自然语言完成找论文与下载 → 用 [`agent-skill/`](../agent-skill/README_zh.md)。
 
+## ⚠️ 使用前提醒：人机验证必须由你本人手动完成
+
+**每次使用前请知悉**：搜索或下载 PDF 时，ScienceDirect / INFORMS 可能会弹出 Cloudflare 人机验证（如「请稍候…」「Verify you are human」、勾选框或图片验证）。
+
+- 脚本与 AI **不能**代替你通过验证，也**不会**自动绕过人机验证。
+- 验证必须由**你本人**在弹出的 Chrome 窗口里手动完成；完成后回到终端按 Enter。
+- 在 AI / 非交互环境中，脚本会暂停并等待信号文件 `%TEMP%\scraper_continue.signal`（按脚本提示创建）后才会继续，最长等待 600 秒。
+- 如果验证反复出现或长时间无法通过，请先停下检查机构登录状态与学校 VPN / 代理，不要陷入验证循环反复重试。
+- 脚本每次启动时也会打印这条提醒；使用 Agent Skill 时，AI 工具在每次使用前也必须先向你说明这条提醒。
+
+---
+
 ## 支持平台
 
 | 脚本 | 平台 | PDF 下载方式 |
 |------|------|-------------|
-| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | Chrome 下载（直连优先）→ CDP `printToPDF` → DevTools 拦截 |
+| `scripts/sd_scraper.py` / `scripts/sd_scraper_en.py` | [ScienceDirect](https://www.sciencedirect.com)（Elsevier） | Chrome 下载（直连优先）→ 浏览器内 fetch 真实 PDF 字节 → DevTools 拦截 |
 | `scripts/informs_scraper.py` / `scripts/informs_scraper_en.py` | [INFORMS PubsOnLine](https://pubsonline.informs.org) | Session Cookie 直连下载 |
 
 `_en.py` 结尾为英文界面版，其余为中文界面版，逻辑基本相同（ScienceDirect 英文版没有 `download_pdfs` 主方法，降级链少一级，见下文）。
@@ -43,6 +55,7 @@
 | `scripts/cdp_scraper.py` | CDP 搜索 + PDF 下载（独立运行，中国大陆推荐） |
 | `scripts/cdp_search.py` | 轻量 CDP 搜索（不下载 PDF） |
 | `scripts/extract_cookies_cdp.py` | 启动 Chrome 调试模式 + 通过 CDP 提取 Cookie |
+| `scripts/probe_vpn.py` | 探测学校 / 机构 VPN 路径是否有效（验证循环失败超过 3 次后使用） |
 
 ---
 
@@ -52,8 +65,8 @@
 |------|---------|----------------|---------|
 | **Cookie** | `browser_cookie3` 从 Chrome 磁盘读取 | CDP 真实 Chrome 提取（含 session cookie）→ 手动 Cookie 文件 / 游客 | `browser_cookie3` 未安装或读取为空（交互模式会先询问下一步） |
 | **搜索** | `curl_cffi` TLS 指纹模拟 | CDP 真实 Chrome 窗口（绕过 Cloudflare JS Challenge） | 搜索返回 0 条结果 |
-| **PDF 下载** | ① `download_pdfs_via_chrome`（策略 A `pdf_url` 直连优先） | ② `download_pdfs` → ③ CDP `printToPDF` → ④ DevTools 拦截 → 全部失败则保留信息表格 | 前一方法 0 篇成功或抛异常 |
-| **响应状态辨别** | 按 HTTP 状态码 / 响应头 / 正文判定 | 区分 Cloudflare 风控、403/429、登录页、假 PDF | 每次 HTTP 响应与 `printToPDF` 前 |
+| **PDF 下载** | ① `download_pdfs_via_chrome`（策略 A `pdf_url` 直连优先） | ② `download_pdfs` → ③ CDP 浏览器内 fetch 真实 PDF 字节 → ④ DevTools 拦截 → 全部失败则保留信息表格 | 前一方法 0 篇成功或抛异常 |
+| **响应状态辨别** | 按 HTTP 状态码 / 响应头 / 正文判定 | 区分 Cloudflare 风控、403/429、登录页、假 PDF | 每次 HTTP 响应与保存 PDF 前 |
 | **网络** | 交互询问使用者（自动检测结果仅作默认建议）；`--proxy` / `--network` 显式指定最高优先 | 非交互环境：自动检测 VPN/代理（优先）→ 检测不到直接国内直连 | 每次运行 |
 | **下载优先级** | 交互询问 / `--priority` 指定（**使用者优先级最高**） | 非交互默认推荐：PDF 优先，失败回退信息表格 | 每次运行 |
 | **信息表格格式** | 交互询问 / `--format` 指定 | 非交互默认 `xlsx` | 每次运行 |
@@ -293,12 +306,13 @@ PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
 - TUN 虚拟网卡 → 系统路由本身已走 VPN，无需额外参数
 - 国内直连 → 不注入任何代理参数
 - 优先级：**使用者显式指定 > 交互询问确认 > 自动检测的 VPN/代理（非交互） > 国内直连**
+- **验证循环 / 网络升级**：本机 VPN / 代理失败超过 3 次时，请使用者提供学校 / 机构 VPN 地址或保存地址的本地路径，用 `scripts/probe_vpn.py "<候选地址或路径>"` 探测有效 VPN 路径；若所有路径全部无效，则回退到本地没有 VPN 的原始直连（ScienceDirect 用 `--network direct`，INFORMS 清空 `HTTPS_PROXY` / `HTTP_PROXY`）
 
 ---
 
 ## 网页返回状态辨别
 
-为避免把登录页、风控页或"假 PDF"当成下载成功，每次 HTTP 响应与 CDP `printToPDF` 前都会做状态辨别：
+为避免把登录页、风控页或"假 PDF"当成下载成功，每次 HTTP 响应与保存 PDF 前都会做状态辨别（且只有 `%PDF` 文件头的内容才会被当作真实 PDF 保存）：
 
 | 判定依据 | 结论 / 提示 |
 |---------|-------------|
@@ -311,7 +325,7 @@ PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
 | `text/html` 或正文以 `<!DOCTYPE`/`<html` 开头（含 sign in/login/captcha） | 登录页/人机验证页（HTML），非 PDF |
 | 其他 | 响应不是 PDF（打印实际 Content-Type） |
 
-- **CDP `printToPDF` 前**：检查标签页最终 `location.href` 与 `document.contentType`，必须落到 `sciencedirectassets.com` 或 contentType 含 pdf；否则判失败，避免把登录页渲染成"假 PDF"
+- **浏览器内 fetch 前**：检查 PDF 标签页最终 `location.href`，必须落到 `sciencedirectassets.com` 或 `.pdf`；随后在该标签页内 `fetch` 取回原始 PDF 字节（校验 `%PDF` 文件头）。不再使用 `Page.printToPDF`（它只会把 Chrome PDF 查看器界面打印成一页"假 PDF"）
 - **DevTools 拦截**：失败 note 会带上实际 HTTP 状态码 / URL
 - **搜索 Token 获取**：区分「Cloudflare 风控拦截」与普通 HTTP 失败 / 未找到 searchToken
 
@@ -329,7 +343,7 @@ PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
   ② download_pdfs（主方法）
       CDP 加载文章页 → 点击 View PDF → 捕获弹窗 URL → curl_cffi 直连
   ③ cdp_download_pdfs（纯 CDP）
-      先确保带登录态的调试 Chrome → 逐篇打开 → printToPDF（需 cdp_scraper.py）
+      先确保带登录态的调试 Chrome → 逐篇打开 PDF 标签页 → 在标签页内 fetch 取回真实 PDF 字节（需 cdp_scraper.py）
   ④ download_pdfs_devtools（websocket-client）
       通过 CDP Network/Fetch 事件拦截 PDF 响应字节
 
@@ -338,6 +352,7 @@ PDF 目录：D:\work\keyword_ml_20261225_120000\pdfs
 ```
 
 - 仅当前一级返回 **0 篇成功**（或抛异常）时才进入下一级；已存在的有效 PDF 计入成功，重跑不会空转
+- **单篇最多自动尝试 3 次**：3 次都失败时，脚本会在 Chrome 新标签页打开该论文的 PDF 页面供使用者手动下载，然后**不等待、继续处理下一篇**，并在日志中明确提示使用者手动下载保存到 `pdfs/`；全部结束后再汇总 `需手动下载: N` 与论文清单（使用 Agent Skill 时，AI 必须在每次出现时都向使用者说明清楚）
 - 调试 Chrome 统一使用 `%TEMP%\chrome_dbg_profile`（启动前由 `_prepare_debug_profile()` 复制默认 Chrome Profile 的 Cookies / Preferences / History / Local Storage / IndexedDB 等，保留机构登录态），调试端口 9222
 
 ```bash
@@ -368,7 +383,7 @@ python scripts/cdp_search.py "machine learning" 10
 `scripts/cdp_scraper.py` 特性：
 - 通过真实 Chrome 窗口绕过 Cloudflare JS Challenge
 - `_DOM_EXTRACT_JS` 从 DOM 提取标题/作者/期刊/年份/PII/DOI
-- PDF 通过 `Page.printToPDF` 捕获（带落地页校验，防"假 PDF"）
+- PDF 通过在 PDF 标签页内 `fetch` 原始字节捕获（校验 `%PDF` 文件头，杜绝"假 PDF"）
 - 自动检测代理（VPN/代理优先，注册表校验 `ProxyEnable`，支持 TUN 网卡检测）
 - 默认输出到启动命令时的当前目录（`-o` 可覆盖）
 

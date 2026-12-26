@@ -29,6 +29,7 @@ SCRIPTS = (
     "extract_cookies_cdp.py",
     "informs_scraper.py",
     "informs_scraper_en.py",
+    "probe_vpn.py",
 )
 
 MODULES = (

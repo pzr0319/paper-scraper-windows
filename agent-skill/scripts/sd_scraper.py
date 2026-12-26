@@ -5,7 +5,7 @@
   Cookie: browser_cookie3 读磁盘（优先）→ CDP 真实 Chrome 提取（含 session）
   搜索:  curl_cffi TLS指纹（优先）→ CDP真实Chrome（被拦截时）
   PDF:   Chrome下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
-         → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
+         → 浏览器内 fetch 取回真实 PDF → DevTools 拦截 → 全部失败则保留信息表格
   输出:  启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
   网络:  交互终端先询问使用者（自动检测仅作默认建议）；非交互自动检测 VPN/代理（优先）→ 国内直连
   询问:  交互模式逐项询问登录状态/Cookie来源/网络/搜索条件/下载优先级/格式/下载位置/文件名
@@ -84,9 +84,22 @@ _NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vp
 
 
 def _is_interactive_stdin():
-    """判断是否处于可交互终端（TTY）。Claude 等非交互环境返回 False。"""
+    """判断是否处于可交互终端（TTY）。Claude 等非交互环境返回 False。
+
+    Windows 下 NUL（< /dev/null）属于字符设备，sys.stdin.isatty() 会误报为 True；
+    这里再用 GetConsoleMode 确认 stdin 是真正的控制台，避免非交互环境误入询问流程。
+    """
     try:
-        return sys.stdin is not None and sys.stdin.isatty()
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        if platform.system() == "Windows":
+            import ctypes
+            import msvcrt
+            handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+            mode = ctypes.c_ulong()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(
+                ctypes.c_void_p(handle), ctypes.byref(mode)))
+        return True
     except Exception:
         return False
 
@@ -288,7 +301,7 @@ def _wait_for_user(prompt_lines, timeout_seconds=600):
     """
     print(prompt_lines)
 
-    if sys.stdin.isatty():
+    if _is_interactive_stdin():
         # 交互模式：正常的 input()
         try:
             input()
@@ -392,63 +405,45 @@ CAPTCHA_SIGNALS = (
     "cf-browser-verification",
 )
 
+# 需要使用者手动完成 / 等待自动通过的 Cloudflare 验证页特征
+_CF_CHALLENGE_SIGNALS = (
+    "just a moment",
+    "请稍候",
+    "checking your browser",
+    "attention required",
+    "verify you are human",
+    "are you a robot",
+    "robot or human",
+    "challenge-platform",
+    "cf-browser-verification",
+    "crasolve",
+)
+
+# 在 PDF 标签页（pdf.sciencedirectassets.com）的页面上下文内读取 PDF 字节。
+# 浏览器已通过 Cloudflare 验证；curl_cffi 等非浏览器请求会被再次拦到安全验证页。
+_PDF_FETCH_JS = """
+async () => {
+  try {
+    const r = await fetch(location.href, {credentials: 'include'});
+    const buf = await r.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
+    }
+    return {ok: true, status: r.status, ct: r.headers.get('content-type') || '',
+            len: buf.byteLength, head: Array.from(u8.slice(0, 4)), b64: btoa(bin)};
+  } catch (e) { return {ok: false, err: String(e)}; }
+}
+"""
+
 # 每次页面加载前注入：隐藏 Chrome 被自动化控制的特征
 # 让 Elsevier/Cloudflare 的检测脚本看不出这是受 DevTools 控制的浏览器
-_STEALTH_JS = """
-(function() {
-    // 1. 隐藏 webdriver 标志（最常见的检测点）
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-
-    // 2. 补全 navigator.plugins（受控 Chrome 默认为空数组）
-    if (navigator.plugins.length === 0) {
-        Object.defineProperty(navigator, 'plugins', {
-            get: () => {
-                const arr = [
-                    { name: 'Chrome PDF Plugin',     filename: 'internal-pdf-viewer' },
-                    { name: 'Chrome PDF Viewer',     filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-                    { name: 'Native Client',         filename: 'internal-nacl-plugin' },
-                ];
-                arr.item = (i) => arr[i];
-                arr.namedItem = (n) => arr.find(p => p.name === n) || null;
-                arr.refresh = () => {};
-                Object.setPrototypeOf(arr, PluginArray.prototype);
-                return arr;
-            }
-        });
-    }
-
-    // 3. 补全 navigator.languages
-    if (!navigator.languages || navigator.languages.length === 0) {
-        Object.defineProperty(navigator, 'languages', { get: () => ['zh-CN', 'zh', 'en-US', 'en'] });
-    }
-
-    // 4. 补全 window.chrome（受控 Chrome 有时缺失）
-    if (!window.chrome) {
-        window.chrome = {
-            runtime: {},
-            loadTimes: function() {},
-            csi: function() {},
-            app: {},
-        };
-    }
-
-    // 5. Notification.permission 不暴露"default"以外的值
-    const _origQuery = window.Notification
-        ? window.Notification.requestPermission
-        : null;
-    if (window.Notification) {
-        try {
-            Object.defineProperty(Notification, 'permission', { get: () => 'default' });
-        } catch (_) {}
-    }
-
-    // 6. 去掉 CDP 注入的全局变量痕迹
-    try { delete window.__nightmare; } catch (_) {}
-    try { delete window._phantom;    } catch (_) {}
-    try { delete window.callPhantom;  } catch (_) {}
-    try { delete document.__defineGetter__; } catch (_) {}
-})();
-"""
+# 不再注入篡改 navigator/window 的隐身脚本：通过调试端口启动的真实 Chrome
+# 本身没有自动化标记，覆盖 navigator.plugins/webdriver 会被 Cloudflare
+# Turnstile 判定为异常环境，导致验证码不渲染或验证成功后陷入循环。
+_STEALTH_JS = "/* no-op */"
 
 
 def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
@@ -1169,20 +1164,10 @@ class ScienceDirectScraper:
             )
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
-            # 访问 ScienceDirect 主页，触发 Cloudflare 自动验证（真实 Chrome 会自动通过）
-            setup_page = ctx.new_page()
-            setup_page.add_init_script(self._STEALTH_SCRIPT)
-            try:
-                setup_page.goto(self.BASE_URL, timeout=20000, wait_until="domcontentloaded")
-                time.sleep(3)
-            except Exception:
-                pass
-
-            # 检查是否有机构访问（防止 session 过期）
-            needs_login = False
-            if not self._check_sd_access(ctx):
-                needs_login = True
-            setup_page.close()
+            # 只打开一个页面完成 Cloudflare 人机验证与权限检查。
+            # 不要同时开两个 ScienceDirect 页面：并发的人机验证会互相覆盖
+            # clearance cookie，导致「验证成功」后仍一直停留在请稍候…循环。
+            needs_login = not self._check_sd_access(ctx)
 
             d, cookie_header = self._get_cookies_via_cdp(ctx)
             if d:
@@ -1308,46 +1293,20 @@ class ScienceDirectScraper:
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
 
-                # 步骤 1+2+3：CDP 加载文章页 → 点击 View PDF → 捕获弹窗 URL
+                # 步骤 1+2+3：CDP 加载文章页 → 点击 View PDF → 在 PDF 标签页内取回真实字节
                 page = ctx.new_page()
-                pdf_assets_url = None
+                pdf_bytes = None
+                pdf_note = ""
                 try:
                     page.add_init_script(self._STEALTH_SCRIPT)
-                    page.goto(article_url, timeout=30000, wait_until="networkidle")
-                    time.sleep(1)
-
-                    # 等待 View PDF 按钮出现
-                    try:
-                        page.wait_for_selector('a[href*="pdfft"]', timeout=10000)
-                    except Exception:
-                        body = page.inner_text("body")[:300]
-                        if "problem providing" in body:
-                            print(
-                                f"  [{idx}/{total}] ✗ 文章页当前被风控/机器人验证拦截"
-                            )
-                            page.close()
-                            fail += 1
-                            continue
-                        print(f"  [{idx}/{total}] ✗ 无 PDF 按钮（无权限？）: {title_short[:35]}")
+                    ok, reason = self._open_article_for_pdf(page, article_url)
+                    if not ok:
+                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
                         fail += 1
                         page.close()
                         continue
 
-                    # 点击按钮 → 浏览器内部弹出新窗口
-                    try:
-                        with page.expect_popup(timeout=15000) as popup_info:
-                            page.click('a[href*="pdfft"]')
-                        popup = popup_info.value
-                        pdf_assets_url = popup.url
-                        popup.close()   # 立即关闭，不让 Chrome 打开 PDF 阅读器
-                    except Exception:
-                        # 没有弹窗：有些浏览器配置直接在当前页跳转
-                        try:
-                            pdf_assets_url = page.eval_on_selector(
-                                'a[href*="pdfft"]', 'el => el.href'
-                            )
-                        except Exception:
-                            pass
+                    pdf_bytes, pdf_note = self._download_pdf_via_browser(page, ctx)
                     page.close()
 
                 except Exception as e:
@@ -1361,34 +1320,18 @@ class ScienceDirectScraper:
                         time.sleep(random.uniform(5, 10))
                     continue
 
-                if not pdf_assets_url:
-                    print(f"  [{idx}/{total}] ✗ 未能获取 PDF 链接: {title_short[:40]}")
+                if not pdf_bytes:
+                    print(f"  [{idx}/{total}] ✗ 未能获取 PDF: {title_short[:40]}  ({pdf_note})")
                     fail += 1
                     if idx < total:
                         time.sleep(random.uniform(5, 10))
                     continue
 
-                # 步骤 4：curl_cffi 直接下载（sciencedirectassets.com 无 JS 验证）
-                try:
-                    headers = dict(_DL_HEADERS)
-                    headers["Referer"] = article_url
-                    resp = dl_session.get(
-                        pdf_assets_url, headers=headers,
-                        allow_redirects=True, timeout=90,
-                    )
-                    is_pdf, reason = _classify_pdf_response(resp)
-                    if is_pdf:
-                        with open(filepath, "wb") as f:
-                            f.write(resp.content)
-                        size_kb = len(resp.content) // 1024
-                        print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)")
-                        success += 1
-                    else:
-                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
-                        fail += 1
-                except Exception as e:
-                    print(f"  [{idx}/{total}] ✗ 下载异常: {title_short[:35]}  ({e})")
-                    fail += 1
+                with open(filepath, "wb") as f:
+                    f.write(pdf_bytes)
+                size_kb = len(pdf_bytes) // 1024
+                print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [浏览器内获取]")
+                success += 1
 
                 if idx < total:
                     time.sleep(random.uniform(5, 10))
@@ -1789,18 +1732,254 @@ class ScienceDirectScraper:
     # ── PDF 下载（Chrome CDP）────────────────────────────────────────────────
 
     # 隐藏 CDP 自动化特征的脚本
-    _STEALTH_SCRIPT = """
-        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-        delete navigator.__proto__.webdriver;
-        window.chrome = window.chrome || { runtime: {} };
-        Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
-        Object.defineProperty(navigator, 'languages', {get: () => ['zh-CN','zh','en']});
-    """
+    _STEALTH_SCRIPT = "/* no-op */"
+
+    @staticmethod
+    def _page_access_state(page):
+        """判断 Playwright 页面状态：ok / challenge / blocked / login / unknown。"""
+        try:
+            url = (page.url or "").lower()
+            title = ""
+            try:
+                title = page.title() or ""
+            except Exception:
+                pass
+            body = ""
+            try:
+                if page.query_selector("body"):
+                    body = page.inner_text("body")[:4000]
+            except Exception:
+                pass
+            text = f"{title}\n{body}".lower()
+            if "crasolve" in url or any(s in text for s in _CF_CHALLENGE_SIGNALS):
+                return "challenge"
+            if "there was a problem providing" in text or "access denied" in text:
+                return "blocked"
+            if "sciencedirect.com" not in url:
+                return "login"
+            if "sign in" in text and "remote access" not in text:
+                return "login"
+            if "/abs/" in url:
+                return "login"
+            return "ok"
+        except Exception:
+            return "unknown"
+
+    def _wait_manual_verification(self, page, context_label=""):
+        """Cloudflare 人机验证：请使用者在 Chrome 窗口中手动完成后继续（最多 3 轮）。"""
+        for round_no in range(1, 4):
+            label = f" — {context_label}" if context_label else ""
+            print(f"\n  [!] 检测到 Cloudflare 人机验证（第 {round_no}/3 轮）{label}")
+            print("  请在打开的 Chrome 窗口中手动完成人机验证（勾选 / 图片验证 / 等待跳转）。")
+            print("  验证通过后页面会自动进入文章；完成后回到终端按 Enter 继续。")
+            print("  非交互环境（AI 工具）：按下方提示创建信号文件后会自动继续。")
+            _wait_for_user(
+                "  >>> 完成人机验证后继续\n"
+                "  >>> 非交互模式下请在 %TEMP% 下创建 scraper_continue.signal 信号文件"
+            )
+            for _ in range(40):
+                state = self._page_access_state(page)
+                if state != "challenge":
+                    return state
+                time.sleep(0.5)
+        return "challenge"
+
+    def _open_article_for_pdf(self, page, article_url):
+        """加载文章页并等待 View PDF 按钮；出现人机验证时请使用者手动完成。
+
+        返回 (ok: bool, reason: str)。使用 domcontentloaded 而不是 networkidle，
+        避免 Cloudflare 验证页让 networkidle 一直挂起直到超时。
+        """
+        try:
+            page.goto(article_url, timeout=30000, wait_until="domcontentloaded")
+        except Exception as e:
+            return False, f"页面加载失败: {e}"
+
+        deadline = time.time() + 180
+        ok_since = None
+        while time.time() < deadline:
+            try:
+                if page.query_selector('a[href*="pdfft"]'):
+                    return True, ""
+            except Exception:
+                pass
+            state = self._page_access_state(page)
+            if state == "challenge":
+                ok_since = None
+                # 先等几秒，看 Cloudflare 是否自动通过
+                auto_until = time.time() + 5
+                passed = False
+                while time.time() < auto_until:
+                    time.sleep(0.5)
+                    try:
+                        if page.query_selector('a[href*="pdfft"]'):
+                            return True, ""
+                    except Exception:
+                        pass
+                    if self._page_access_state(page) != "challenge":
+                        passed = True
+                        break
+                if not passed:
+                    state = self._wait_manual_verification(page, article_url)
+                    if state == "challenge":
+                        return False, "人机验证超过 3 轮仍未通过（请确认网络 / VPN 与登录状态）"
+                    if state == "blocked":
+                        return False, "被风控/机器人验证拦截（problem providing / access denied）"
+                    if state == "login":
+                        return False, "需要机构登录（页面跳转登录页或仅有摘要权限）"
+                continue
+            if state == "blocked":
+                return False, "被风控/机器人验证拦截（problem providing / access denied）"
+            if state == "login":
+                return False, "需要机构登录（页面跳转登录页或仅有摘要权限）"
+            if state == "ok":
+                if ok_since is None:
+                    ok_since = time.time()
+                elif time.time() - ok_since > 15:
+                    return False, "无 PDF 按钮（可能无权限或非 Elsevier 期刊）"
+            else:
+                ok_since = None
+            time.sleep(0.5)
+        return False, "等待文章页加载超时（未找到 PDF 按钮）"
+
+    def _fresh_cookie_header(self, ctx):
+        """从当前 Chrome 上下文重新读取 Cookie（人机验证通过后可能新增 clearance cookie）。"""
+        try:
+            cookies = ctx.cookies([
+                "https://www.sciencedirect.com",
+                "https://www.sciencedirectassets.com",
+                "https://pdf.sciencedirectassets.com",
+                "https://www.elsevier.com",
+            ])
+            return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+        except Exception:
+            return ""
+
+    def _download_pdf_via_browser(self, page, ctx):
+        """在当前文章页取得 View PDF 链接，在新标签页内用浏览器 fetch 取回真实 PDF 字节。
+
+        不依赖 curl_cffi：Cloudflare 会对非浏览器请求返回人机验证 HTML（即使带 Cookie 和
+        正确 UA），而浏览器已通过验证；在 PDF 标签页上下文内 fetch 同一 URL 可拿到真实 PDF。
+        返回 (bytes | None, note)。
+        """
+        import base64
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        try:
+            href = page.eval_on_selector('a[href*="pdfft"]', 'el => el.href') or ""
+        except Exception:
+            href = ""
+        if not href:
+            return None, "未找到 View PDF 链接"
+
+        debug_base = f"http://127.0.0.1:{self.CHROME_DBG_PORT}"
+        tab_id = ""
+        try:
+            req = urllib.request.Request(
+                f"{debug_base}/json/new?{urllib.parse.quote(href, safe=':/?&=%')}",
+                method="PUT")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tab = _json.loads(r.read())
+            tab_id = tab.get("id") or ""
+        except Exception as e:
+            return None, f"无法打开 PDF 标签页: {e}"
+        if not tab_id:
+            return None, "无法创建 PDF 标签页"
+
+        try:
+            asset_url = ""
+            ws_url = ""
+            deadline = time.time() + 40
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{debug_base}/json", timeout=5) as r:
+                        targets = _json.loads(r.read())
+                except Exception:
+                    targets = []
+                for t in targets:
+                    if t.get("id") != tab_id:
+                        continue
+                    u = t.get("url") or ""
+                    if "sciencedirectassets.com" in u or u.lower().split("?")[0].endswith(".pdf"):
+                        asset_url = u
+                        ws_url = t.get("webSocketDebuggerUrl") or ""
+                    break
+                if asset_url:
+                    break
+                time.sleep(0.5)
+            if not asset_url:
+                return None, "PDF 标签页未跳转到 PDF 资产地址（可能被验证/登录拦截）"
+
+            import websocket
+            ws = websocket.create_connection(ws_url, timeout=60, suppress_origin=True)
+            try:
+                expr = "(" + _PDF_FETCH_JS + ")()"
+                ws.send(_json.dumps({"id": 1, "method": "Runtime.evaluate",
+                                     "params": {"expression": expr, "awaitPromise": True,
+                                                "returnByValue": True}}))
+                resp = None
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    try:
+                        msg = _json.loads(ws.recv())
+                    except Exception:
+                        continue
+                    if msg.get("id") == 1:
+                        resp = msg
+                        break
+                val = ((resp or {}).get("result", {}).get("result", {}) or {}).get("value")
+                if isinstance(val, str) and val:
+                    try:
+                        val = _json.loads(val)
+                    except Exception:
+                        pass
+                data_obj = val if isinstance(val, dict) else {}
+                if (data_obj.get("ok") and data_obj.get("head") == [37, 80, 68, 70]
+                        and data_obj.get("b64")):
+                    data = base64.b64decode(data_obj["b64"])
+                    if data[:4] == b"%PDF" and len(data) > 10000:
+                        return data, f"已从浏览器取回 {len(data):,} 字节"
+                    return None, f"浏览器返回的不是有效 PDF（{len(data)} 字节）"
+                return None, f"浏览器内取回 PDF 失败: {str(data_obj)[:120]}"
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        finally:
+            try:
+                urllib.request.urlopen(f"{debug_base}/json/close/{tab_id}", timeout=10).read()
+            except Exception:
+                pass
+    def _open_pdf_for_manual_download(self, page):
+        """在新标签页打开该论文的 PDF 页面并保留给使用者手动下载。返回 (ok, note)。"""
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        try:
+            href = page.eval_on_selector('a[href*="pdfft"]', 'el => el.href') or ""
+        except Exception:
+            href = ""
+        if not href:
+            return False, "未找到 View PDF 链接"
+        debug_base = f"http://127.0.0.1:{self.CHROME_DBG_PORT}"
+        try:
+            req = urllib.request.Request(
+                f"{debug_base}/json/new?{urllib.parse.quote(href, safe=':/?&=%')}",
+                method="PUT")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tab = _json.loads(r.read())
+            if tab.get("id"):
+                return True, "已在新标签页打开，请手动下载/保存"
+            return False, "无法创建标签页"
+        except Exception as e:
+            return False, f"打开手动下载页面失败: {e}"
 
     def _check_sd_access(self, ctx, test_pii=None):
         """
         检查当前 Chrome 是否有机构全文访问权限。
-        返回 True 表示有权限，False 表示需要登录（含 CARSI 重定向情形）。
+        返回 True 表示有权限，False 表示需要登录 / 仍处于人机验证。
         """
         check_page = ctx.new_page()
         try:
@@ -1809,20 +1988,20 @@ class ScienceDirectScraper:
                 url = f"{self.BASE_URL}/science/article/pii/{test_pii}"
             else:
                 url = self.BASE_URL
-            check_page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            try:
+                check_page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            except Exception:
+                pass
             time.sleep(2)
-            current_url = check_page.url
-            # 被重定向到 ScienceDirect 以外（如 CARSI/Shibboleth 登录页）
-            if "sciencedirect.com" not in current_url:
-                return False
-            # 跳转到 /abs/ 说明只有摘要访问权
-            if test_pii and "/abs/" in current_url:
-                return False
-            # 页面有 Sign in 且无 Remote access 提示 → 未登录
-            body_text = check_page.inner_text("body")
-            if "Sign in" in body_text and "Remote access" not in body_text:
-                return False
-            return True
+            state = self._page_access_state(check_page)
+            for _ in range(10):
+                if state != "unknown":
+                    break
+                time.sleep(0.5)
+                state = self._page_access_state(check_page)
+            if state == "challenge":
+                state = self._wait_manual_verification(check_page, "机构访问权限检查")
+            return state == "ok"
         except Exception:
             return False
         finally:
@@ -1882,6 +2061,8 @@ class ScienceDirectScraper:
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
         success = skip = fail = existing = 0
+        manual = 0
+        manual_items = []
 
         print(f"\n[Chrome PDF 下载]  共 {total} 篇，保存至 {pdf_dir}")
 
@@ -1969,13 +2150,17 @@ class ScienceDirectScraper:
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
 
-                # ── 策略 A：用搜索结果里的 pdf_url 直接 HTTP 下载 ──────────
-                # pdf_url 是带 md5/pid 参数的 pdfft 链接，可直接重定向到
-                # pdf.sciencedirectassets.com，不触发 Cloudflare JS challenge
-                pdf_url_from_search = article.get("pdf_url", "")
+                # 每篇最多自动尝试 3 次（策略A算第 1 次）；仍失败 → 打开 PDF 页面供手动下载并继续下一篇
+                max_attempts = 3
+                attempts_done = 0
+                last_reason = ""
                 downloaded = False
+                page = None
 
+                # 尝试 1：策略 A —— 用搜索结果里的 pdf_url 直接 HTTP 下载
+                pdf_url_from_search = article.get("pdf_url", "")
                 if pdf_url_from_search and "pdfft" in pdf_url_from_search:
+                    attempts_done = 1
                     try:
                         headers_a = dict(_DL_HEADERS)
                         headers_a["Referer"] = article_url
@@ -1991,108 +2176,110 @@ class ScienceDirectScraper:
                             with open(filepath, "wb") as f:
                                 f.write(resp.content)
                             size_kb = os.path.getsize(filepath) // 1024
-                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [直连]")
+                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [直连，第 1/{max_attempts} 次尝试]")
                             success += 1
                             downloaded = True
                         else:
-                            print(f"  [{idx}/{total}] 策略A直连未成功（{reason}），尝试策略B…")
+                            last_reason = reason
+                            print(f"  [{idx}/{total}] 第 1/{max_attempts} 次直连失败（{reason}），改用浏览器内获取…")
                     except Exception as e:
-                        print(f"  [{idx}/{total}] 策略A直连异常（{e}），尝试策略B…")
+                        last_reason = str(e)
+                        print(f"  [{idx}/{total}] 第 1/{max_attempts} 次直连异常（{e}），改用浏览器内获取…")
+
+                # 尝试 2~3（或 1~3）：策略 B —— 在浏览器内取回真实 PDF 字节
+                while not downloaded and attempts_done < max_attempts:
+                    attempts_done += 1
+                    try:
+                        if page is None or page.is_closed():
+                            page = ctx.new_page()
+                            page.add_init_script(self._STEALTH_SCRIPT)
+                            ok, reason = self._open_article_for_pdf(page, article_url)
+                            if not ok:
+                                last_reason = reason
+                                print(f"  [{idx}/{total}] 第 {attempts_done}/{max_attempts} 次尝试失败: {reason}: {title_short[:40]}")
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+                                page = None
+                                if attempts_done < max_attempts:
+                                    time.sleep(2)
+                                continue
+
+                        pdf_bytes, note = self._download_pdf_via_browser(page, ctx)
+                        if pdf_bytes:
+                            with open(filepath, "wb") as f:
+                                f.write(pdf_bytes)
+                            size_kb = len(pdf_bytes) // 1024
+                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [浏览器内获取，第 {attempts_done}/{max_attempts} 次尝试]")
+                            success += 1
+                            downloaded = True
+                            break
+                        last_reason = note
+                        print(f"  [{idx}/{total}] 第 {attempts_done}/{max_attempts} 次尝试失败: {note}: {title_short[:35]}")
+                    except Exception as e:
+                        last_reason = str(e)
+                        print(f"  [{idx}/{total}] 第 {attempts_done}/{max_attempts} 次尝试异常: {title_short[:35]} ({e})")
+                        try:
+                            if page is not None:
+                                page.close()
+                        except Exception:
+                            pass
+                        page = None
+                    if attempts_done < max_attempts:
+                        time.sleep(2)
 
                 if downloaded:
+                    try:
+                        if page is not None:
+                            page.close()
+                    except Exception:
+                        pass
                     if idx < total:
                         time.sleep(random.uniform(3, 6))
                     continue
 
-                # ── 策略 B：CDP 加载文章页 → 点击 View PDF → curl_cffi 下载 ─
-                page = ctx.new_page()
+                # 连续 3 次自动下载失败：打开 PDF 页面供使用者手动下载，然后继续下一篇（不等候）
+                opened, open_note = False, last_reason
                 try:
-                    page.add_init_script(self._STEALTH_SCRIPT)
-                    page.goto(article_url, timeout=30000, wait_until="networkidle")
-                    time.sleep(1)
-
-                    # 检查是否有下载按钮（有权限才有）
-                    try:
-                        page.wait_for_selector('a[href*="pdfft"]', timeout=8000)
-                    except Exception:
-                        page_text = ""
-                        try:
-                            page_text = page.inner_text("body")[:300]
-                        except Exception:
-                            pass
-                        if "problem providing" in page_text or "crasolve" in page.url:
-                            print(
-                                f"  [{idx}/{total}] ✗ 文章页当前被风控/机器人验证拦截"
-                            )
-                            page.close()
-                            fail += 1
-                            continue
-                        print(f"  [{idx}/{total}] ✗ 无下载按钮（可能无权限）: {title_short[:40]}")
-                        fail += 1
-                        page.close()
-                        continue
-
-                    # 点击按钮，捕获弹出的 PDF 窗口 URL
-                    pdf_assets_url = None
-                    try:
-                        with page.expect_popup(timeout=15000) as popup_info:
-                            page.click('a[href*="pdfft"]')
-                        popup = popup_info.value
-                        pdf_assets_url = popup.url
-                        popup.close()
-                    except Exception:
-                        # 没有弹窗，获取当前 href 作为备用
-                        try:
-                            pdf_assets_url = page.eval_on_selector(
-                                'a[href*="pdfft"]', 'el => el.href'
-                            )
-                        except Exception:
-                            pass
-                    page.close()
-
-                    if not pdf_assets_url:
-                        raise RuntimeError("无法获取 PDF 链接")
-
-                    # 若是 sciencedirectassets.com 直接下载，否则也尝试
-                    headers_b = dict(_DL_HEADERS)
-                    headers_b["Referer"] = article_url
-                    headers_b["sec-fetch-site"] = "cross-site"
-                    resp = dl_session.get(
-                        pdf_assets_url,
-                        headers=headers_b,
-                        allow_redirects=True,
-                        timeout=60,
-                    )
-                    is_pdf, reason = _classify_pdf_response(resp)
-                    if is_pdf:
-                        with open(filepath, "wb") as f:
-                            f.write(resp.content)
-                        size_kb = os.path.getsize(filepath) // 1024
-                        print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [CDP+直连]")
-                        success += 1
-                    else:
-                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
-                        fail += 1
-
+                    if page is None or page.is_closed():
+                        page = ctx.new_page()
+                        page.add_init_script(self._STEALTH_SCRIPT)
+                        self._open_article_for_pdf(page, article_url)
+                    if page is not None and not page.is_closed():
+                        opened, open_note = self._open_pdf_for_manual_download(page)
                 except Exception as e:
-                    print(f"  [{idx}/{total}] ✗ 失败: {title_short[:40]}  ({e})")
-                    fail += 1
-                    try:
+                    opened, open_note = False, str(e)
+                try:
+                    if page is not None:
                         page.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+                if opened:
+                    manual += 1
+                    manual_items.append((idx, filename, title_short))
+                    print(f"  [{idx}/{total}] ⚠ 自动下载连续 {max_attempts} 次失败：{title_short[:40]}")
+                    print(f"             → 已在 Chrome 新标签页打开该论文的 PDF 页面，请使用者手动下载并保存到：{pdf_dir}")
+                    print("             → 脚本不等待，继续处理下一篇…")
+                else:
+                    fail += 1
+                    print(f"  [{idx}/{total}] ✗ 自动下载连续 {max_attempts} 次失败，且无法打开手动下载页面（{open_note}）: {title_short[:35]}")
 
                 if idx < total:
-                    time.sleep(random.uniform(3, 6))
+                    time.sleep(random.uniform(2, 4))
 
-        print(f"\n[完成] 成功: {success}  已存在: {existing}  失败: {fail}  跳过: {skip}")
+        print(f"\n[完成] 成功: {success}  已存在: {existing}  需手动下载: {manual}  失败: {fail}  跳过: {skip}")
         if chrome_proc is not None:
             print(f"\n  提示：调试用的 Chrome 仍在运行 (PID {chrome_proc.pid})")
             if platform.system() == "Windows":
                 print("  如需关闭：taskkill /F /IM chrome.exe")
             else:
                 print("  如需关闭：pkill -f 'Google Chrome'")
-        return success + existing
+        if manual:
+            print(f"\n  ℹ️ 共 {manual} 篇需要使用者手动下载（已在 Chrome 新标签页打开对应 PDF 页面，请手动保存到 {pdf_dir}）：")
+            for i, fn, t in manual_items:
+                print(f"     [{i}/{total}] {t}  → 建议文件名：{fn}")
+        return success + existing + manual
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -2163,6 +2350,19 @@ def _prepare_debug_profile(profile_dir):
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             except Exception as e:
                 print(f"  [警告] 同步目录 {dname} 失败：{e}（将继续）")
+                msg = str(e).lower()
+                if "另一个程序正在使用" in str(e) or "being used by another process" in msg:
+                    print("  提示：Chrome 正在运行并锁定了 Cookie 数据库；请先完全关闭 Chrome 后重试，"
+                          "否则调试 Chrome 将没有登录态。")
+
+    # Chrome 的 Cookie 解密密钥保存在 User Data 根目录的 Local State。
+    # 只复制 Default/ 而不同步 Local State，调试 Chrome 无法解密已复制的 Cookie（登录态丢失）。
+    local_state_src = os.path.join(os.path.dirname(default_profile), "Local State")
+    if os.path.exists(local_state_src):
+        try:
+            shutil.copy2(local_state_src, os.path.join(profile_dir, "Local State"))
+        except Exception as e:
+            print(f"  [警告] 复制 Local State 失败：{e}（可能无法保留登录态）")
 
     # 仅清理调试 profile 的残留锁文件，不影响用户正在使用的 Chrome。
     for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
@@ -2307,7 +2507,7 @@ def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
     顺序：
       ① download_pdfs_via_chrome  （策略A pdf_url 直连优先 + 策略B CDP 点击）
       ② download_pdfs             （主方法：CDP 点击 → 捕获 URL → curl_cffi 直连）
-      ③ cdp_download_pdfs         （纯 CDP printToPDF；先确保带登录态的调试 Chrome）
+      ③ cdp_download_pdfs         （纯 CDP：在 PDF 标签页内 fetch 取回真实字节；先确保带登录态的调试 Chrome）
       ④ download_pdfs_devtools    （websocket-client 拦截响应；内部自动启动调试 Chrome）
     返回磁盘上有效 PDF 数量（0 表示未下载到任何 PDF，仅保留信息表格）。
     """
@@ -2333,7 +2533,7 @@ def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
         except Exception as e:
             print(f"  ✗ ② 异常: {e}")
 
-    # ③ 纯 CDP printToPDF（需 cdp_scraper + 带登录态的调试 Chrome）
+    # ③ 纯 CDP 浏览器内 fetch（需 cdp_scraper + 带登录态的调试 Chrome）
     if HAS_CDP:
         print("  尝试 ③ CDP PDF 下载…")
         try:
@@ -2703,6 +2903,16 @@ def interactive_mode():
 # 命令行入口
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _print_manual_verification_notice():
+    """每次运行前提醒：人机验证必须由使用者本人在 Chrome 中手动完成。"""
+    print("=" * 60)
+    print("  使用前提醒：搜索或下载 PDF 时，目标网站可能出现 Cloudflare 人机验证")
+    print("  （如「请稍候…」/「Verify you are human」/ 勾选框 / 图片验证）。")
+    print("  脚本无法自动通过验证，必须由你本人在弹出的 Chrome 窗口里手动完成；")
+    print("  完成后回到终端按 Enter（非交互环境按提示创建 scraper_continue.signal 信号文件）继续。")
+    print("=" * 60)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="ScienceDirect 论文抓取工具 v2.1 — TLS指纹优先，自动降级CDP",
@@ -2721,7 +2931,7 @@ def build_parser():
   Cookie:  browser_cookie3 读磁盘（优先）→ CDP 真实 Chrome 提取（含 session）
   搜索:   curl_cffi TLS指纹（优先）→ CDP 真实Chrome（被JS Challenge拦截时）
   PDF:    Chrome 下载（策略A pdf_url直连优先）→ 主方法(CDP点击捕获URL+curl_cffi直连)
-          → CDP printToPDF → DevTools 拦截 → 全部失败则保留信息表格
+          → 浏览器内 fetch 取回真实 PDF → DevTools 拦截 → 全部失败则保留信息表格
   输出:   启动目录（默认）→ --output 指定路径（使用者指定优先级最高）
   网络:   交互终端先询问使用者（自动检测仅作默认建议）；非交互环境自动检测 VPN/代理（优先）→ 国内直连
         """,
@@ -2765,6 +2975,7 @@ def build_parser():
 
 
 def main():
+    _print_manual_verification_notice()
     parser = build_parser()
     args = parser.parse_args()
 

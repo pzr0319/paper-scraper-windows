@@ -26,6 +26,18 @@ This repository contains two parallel deliverables of the same project, each in 
 
 ---
 
+## ⚠️ Before You Start: Human Verification Must Be Done Manually by You
+
+**Please read before every use**: during search or PDF download, ScienceDirect / INFORMS may show a Cloudflare human verification page (e.g. "Just a moment…", "Verify you are human", a checkbox or an image challenge).
+
+- The scripts and the AI **cannot** pass verification for you and **will not** bypass human verification automatically.
+- You must complete verification **yourself** in the opened Chrome window; then press Enter in the terminal.
+- In an AI / non-interactive environment the script pauses and waits for the signal file `%TEMP%\scraper_continue.signal` (create it as prompted) before continuing, up to 600 seconds.
+- If verification keeps appearing or cannot be passed, stop and check your institutional login and school VPN / proxy instead of retrying in a loop.
+- Every script prints this reminder at startup; the AI tool must also tell you this reminder before every use.
+
+---
+
 ## Using as a Claude Skill
 
 This directory is a complete Agent Skill package — **only for local, interactive AI tools that can run local commands (e.g. Claude Code)**; **Claude web / mobile apps are not supported** (their sandbox cannot access your local Chrome login state or local files).
@@ -55,7 +67,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    ```bash
    python "<skill_dir>/scripts/doctor.py"
    ```
-   to check Python, required/optional dependencies, the 7 core scripts, Chrome, network and cookie counts. If dependencies are missing it explains and, after your consent, runs `python "<skill_dir>/scripts/setup_env.py" --yes` to install them; if Chrome is not signed in to your institution it guides you to sign in first.
+   to check Python, required/optional dependencies, the 8 scripts, Chrome, network and cookie counts. If dependencies are missing it explains and, after your consent, runs `python "<skill_dir>/scripts/setup_env.py" --yes` to install them; if Chrome is not signed in to your institution it guides you to sign in first.
 2. **Ask the literature search requirements first, before searching** (do not run any search until the user answers; never silently use defaults; never re-ask what has already been answered) — always confirm the keywords/topic (never preset an example keyword), platform, count, sort criterion, etc.:
 
    | # | Question | Suggested default |
@@ -80,8 +92,9 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
 
    Scripts additionally sort results locally by date to guarantee the requested order. If a sort criterion or filter is not supported by the platform API (e.g. oldest-first on ScienceDirect, sorting in INFORMS `journal` / `toc` modes), the request must be rejected with a clear reason and the user asked to choose a supported option — never silently substitute. End users must go through the questioning flow; developer self-tests / automated tests may call the CLI directly without it.
 
-3. **Execute**: map the answers to CLI flags and call the scraper scripts under `scripts/` (never use `--interactive`).
+3. **Execute**: map the answers to CLI flags and call the scraper scripts under `scripts/` (never use `--interactive`). **Each paper gets up to 3 automatic attempts**; if all 3 fail, the script opens that paper's PDF page in a new Chrome tab for the user to download manually and **continues with the next paper without waiting**. Every time this happens, the AI must clearly tell the user first, e.g.: "Paper X <title> could not be downloaded automatically — I opened its PDF page in a new Chrome tab; please download and save it to `<output>/pdfs/` yourself; I'll continue with the next paper." After everything finishes, remind the user once more with the `Manual: N` list.
 4. **Report**: based on the closing summary lines (`完成！成果类型：` / `[CSV] 已保存 →` etc.), clearly tell the user whether PDFs or only an info table were obtained, the actual file paths, and advice on failure reasons.
+5. **Network escalation**: if the local VPN / proxy cannot break the site's verification loop and fails **more than 3 times**, ask the user for the school/institution VPN address or a local path, and probe valid VPN paths with `scripts/probe_vpn.py "<candidate or path>"` (a `valid=true` proxy → `--proxy`; TUN → `--network vpn`). If every path is invalid, fall back to the local original direct connection without VPN (ScienceDirect `--network direct`; INFORMS with proxy environment variables cleared).
 
 ### Supported platforms and capabilities
 
@@ -113,7 +126,8 @@ agent-skill/
 │   ├── informs_scraper.py / informs_scraper_en.py
 │   ├── cdp_scraper.py
 │   ├── cdp_search.py
-│   └── extract_cookies_cdp.py
+│   ├── extract_cookies_cdp.py
+│   └── probe_vpn.py             # Probe school/institution VPN paths (verification-loop escalation)
 ├── references/
 │   └── troubleshooting.md       # Beginner-friendly troubleshooting guide
 ├── docs/

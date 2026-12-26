@@ -26,6 +26,18 @@
 
 ---
 
+## ⚠️ 使用前提醒：人机验证必须由你本人手动完成
+
+**每次使用前请知悉**：搜索或下载 PDF 时，ScienceDirect / INFORMS 可能会弹出 Cloudflare 人机验证（如「请稍候…」「Verify you are human」、勾选框或图片验证）。
+
+- 脚本与 AI **不能**代替你通过验证，也**不会**自动绕过人机验证。
+- 验证必须由**你本人**在弹出的 Chrome 窗口里手动完成；完成后回到终端按 Enter。
+- 在 AI / 非交互环境中，脚本会暂停并等待信号文件 `%TEMP%\scraper_continue.signal`（按脚本提示创建）后才会继续，最长等待 600 秒。
+- 如果验证反复出现或长时间无法通过，请先停下检查机构登录状态与学校 VPN / 代理，不要陷入验证循环反复重试。
+- 脚本每次启动时也会打印这条提醒；AI 工具在每次使用前也必须先向你说明这条提醒。
+
+---
+
 ## 作为 Claude Skill 使用
 
 本目录是一个完整的 Agent Skill 包 —— **仅适用于本地、可交互、能执行本地命令的 AI 工具（如 Claude Code）**；**不支持 Claude 网页端 / 手机端**（云端沙盒无法访问本机 Chrome 登录态与本地文件）。
@@ -55,7 +67,7 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
    ```bash
    python "<skill_dir>/scripts/doctor.py"
    ```
-   检查 Python、必需/可选依赖、7 个核心脚本、Chrome、网络与 Cookie 数量。缺依赖时会说明并征得同意后运行 `python "<skill_dir>/scripts/setup_env.py" --yes` 安装；若 Chrome 未登录机构账号会引导先登录。
+   检查 Python、必需/可选依赖、8 个脚本、Chrome、网络与 Cookie 数量。缺依赖时会说明并征得同意后运行 `python "<skill_dir>/scripts/setup_env.py" --yes` 安装；若 Chrome 未登录机构账号会引导先登录。
 2. **先询问「文献查找要求」再搜索**（未得到使用者明确回答前不得执行搜索；不静默采用默认值，已说过的项不重复问）——必须确认关键词/检索主题（不得预设示例关键词）、平台、数量、排序标准等：
 
    | # | 询问项 | 推荐默认 |
@@ -80,8 +92,9 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
 
    脚本会按所选标准在本地再次排序；若使用者要求的排序标准或筛选条件不被平台接口支持（如 ScienceDirect 的最早优先 `date-asc`、INFORMS 的 `journal` / `toc` 模式排序），必须先驳回并告知原因，请使用者改选，不得静默替换。面向使用者必须询问；开发者自测 / 自动化测试可直接传参调用，不走对话询问。
 
-3. **执行**：把回答转成命令行参数，调用 `scripts/` 下的抓取脚本（不使用 `--interactive`）。
+3. **执行**：把回答转成命令行参数，调用 `scripts/` 下的抓取脚本（不使用 `--interactive`）。**每篇论文自动最多尝试 3 次**；若 3 次都失败，脚本会在 Chrome 新标签页打开该论文的 PDF 页面供使用者手动下载，并**不等待、继续处理下一篇**。每出现一篇这种情况，AI 都必须先用清楚的话告诉使用者：「第 X 篇《标题》自动下载失败，我已在 Chrome 新标签页打开它的 PDF 页面，请你手动下载并保存到 `<输出目录>/pdfs/`；我先继续处理下一篇。」全部结束后再按 `需手动下载: N` 清单集中提醒一次。
 4. **汇报**：根据结尾总结行（`完成！成果类型：` / `[CSV] 已保存 →` 等）明确告知拿到 PDF 还是仅信息表格、实际文件路径与失败原因建议。
+5. **网络升级**：本机 VPN / 代理无法突破网站验证循环且失败**超过 3 次**时，请使用者提供学校 / 机构 VPN 地址或保存地址的本地路径，用 `scripts/probe_vpn.py "<候选地址或路径>"` 逐个探测有效 VPN 路径（`valid=true` 的代理用 `--proxy`，TUN 用 `--network vpn`）；若所有路径全部无效，则回退到本地不使用 VPN 的原始直连（ScienceDirect 加 `--network direct`，INFORMS 清空代理环境变量后运行）。
 
 ### 支持平台与能力
 
@@ -113,7 +126,8 @@ agent-skill/
 │   ├── informs_scraper.py / informs_scraper_en.py
 │   ├── cdp_scraper.py
 │   ├── cdp_search.py
-│   └── extract_cookies_cdp.py
+│   ├── extract_cookies_cdp.py
+│   └── probe_vpn.py             # 探测学校/机构 VPN 路径（验证循环升级）
 ├── references/
 │   └── troubleshooting.md       # 小白排错指南
 ├── docs/

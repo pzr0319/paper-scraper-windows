@@ -4,7 +4,7 @@
 Fallback strategy:
   Cookie: browser_cookie3 from disk (preferred) → CDP real Chrome extraction (incl. session)
   Search: curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when blocked)
-  PDF:    Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
+  PDF:    Chrome download (Strategy A pdf_url direct first) → in-browser fetch of real PDF bytes → DevTools capture → info table fallback
   Output: launch directory (default) → --output custom path (user-specified has highest priority)
   Network: interactive terminal asks user first (auto-detect is only a default suggestion);
            non-interactive auto-detects VPN/proxy (preferred) → domestic direct
@@ -85,9 +85,22 @@ _NETWORK_SELECTION = {}  # {"proxy": str|None, "label": str, "mode": "proxy"|"vp
 
 
 def _is_interactive_stdin():
-    """Whether stdin is an interactive terminal (TTY). False in Claude/agent environments."""
+    """Whether stdin is an interactive terminal (TTY). False in Claude/agent environments.
+
+    On Windows, NUL (< /dev/null) is a character device and sys.stdin.isatty() wrongly
+    returns True; GetConsoleMode confirms stdin is a real console.
+    """
     try:
-        return sys.stdin is not None and sys.stdin.isatty()
+        if sys.stdin is None or not sys.stdin.isatty():
+            return False
+        if platform.system() == "Windows":
+            import ctypes
+            import msvcrt
+            handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+            mode = ctypes.c_ulong()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(
+                ctypes.c_void_p(handle), ctypes.byref(mode)))
+        return True
     except Exception:
         return False
 
@@ -277,7 +290,7 @@ def _classify_pdf_response(resp):
 def _wait_for_user(prompt_lines, timeout_seconds=600):
     """Wait for user confirmation. Supports interactive (Enter) and non-interactive (signal file)."""
     print(prompt_lines)
-    if sys.stdin.isatty():
+    if _is_interactive_stdin():
         try:
             input()
         except EOFError:
@@ -369,59 +382,45 @@ CAPTCHA_SIGNALS = (
     "cf-browser-verification",
 )
 
-# Injected before each page load to hide Chrome automation fingerprints
-_STEALTH_JS = """
-(function() {
-    // 1. Hide webdriver flag (most common detection point)
-    Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+# Cloudflare verification pages that need the user to complete manually (or auto-pass)
+_CF_CHALLENGE_SIGNALS = (
+    "just a moment",
+    "请稍候",
+    "checking your browser",
+    "attention required",
+    "verify you are human",
+    "are you a robot",
+    "robot or human",
+    "challenge-platform",
+    "cf-browser-verification",
+    "crasolve",
+)
 
-    // 2. Populate navigator.plugins (empty in controlled Chrome)
-    if (navigator.plugins.length === 0) {
-        Object.defineProperty(navigator, 'plugins', {
-            get: () => {
-                const arr = [
-                    { name: 'Chrome PDF Plugin',     filename: 'internal-pdf-viewer' },
-                    { name: 'Chrome PDF Viewer',     filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai' },
-                    { name: 'Native Client',         filename: 'internal-nacl-plugin' },
-                ];
-                arr.item = (i) => arr[i];
-                arr.namedItem = (n) => arr.find(p => p.name === n) || null;
-                arr.refresh = () => {};
-                Object.setPrototypeOf(arr, PluginArray.prototype);
-                return arr;
-            }
-        });
+# Fetch the PDF bytes inside the PDF tab's page context (pdf.sciencedirectassets.com).
+# The browser has already passed Cloudflare; non-browser clients (curl_cffi) get a
+# security-verification HTML page again even with cookies and the correct UA.
+_PDF_FETCH_JS = """
+async () => {
+  try {
+    const r = await fetch(location.href, {credentials: 'include'});
+    const buf = await r.arrayBuffer();
+    const u8 = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < u8.length; i += chunk) {
+      bin += String.fromCharCode.apply(null, u8.subarray(i, i + chunk));
     }
-
-    // 3. Populate navigator.languages
-    if (!navigator.languages || navigator.languages.length === 0) {
-        Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en', 'zh-CN', 'zh'] });
-    }
-
-    // 4. Populate window.chrome (sometimes missing in controlled Chrome)
-    if (!window.chrome) {
-        window.chrome = {
-            runtime: {},
-            loadTimes: function() {},
-            csi: function() {},
-            app: {},
-        };
-    }
-
-    // 5. Keep Notification.permission as 'default'
-    if (window.Notification) {
-        try {
-            Object.defineProperty(Notification, 'permission', { get: () => 'default' });
-        } catch (_) {}
-    }
-
-    // 6. Remove CDP-injected global variable traces
-    try { delete window.__nightmare; } catch (_) {}
-    try { delete window._phantom;    } catch (_) {}
-    try { delete window.callPhantom;  } catch (_) {}
-    try { delete document.__defineGetter__; } catch (_) {}
-})();
+    return {ok: true, status: r.status, ct: r.headers.get('content-type') || '',
+            len: buf.byteLength, head: Array.from(u8.slice(0, 4)), b64: btoa(bin)};
+  } catch (e) { return {ok: false, err: String(e)}; }
+}
 """
+
+# Injected before each page load to hide Chrome automation fingerprints
+# 不再注入篡改 navigator/window 的隐身脚本：通过调试端口启动的真实 Chrome
+# 本身没有自动化标记，覆盖 navigator.plugins/webdriver 会被 Cloudflare
+# Turnstile 判定为异常环境，导致验证码不渲染或验证成功后陷入循环。
+_STEALTH_JS = "/* no-op */"
 
 
 def _dt_capture_pdf(ws_url: str, url: str, timeout: int = 35):
@@ -1088,18 +1087,10 @@ class ScienceDirectScraper:
             )
             ctx = browser.contexts[0] if browser.contexts else browser.new_context()
 
-            setup_page = ctx.new_page()
-            setup_page.add_init_script(self._STEALTH_SCRIPT)
-            try:
-                setup_page.goto(self.BASE_URL, timeout=20000, wait_until="domcontentloaded")
-                time.sleep(3)
-            except Exception:
-                pass
-
-            needs_login = False
-            if not self._check_sd_access(ctx):
-                needs_login = True
-            setup_page.close()
+            # Open only ONE ScienceDirect page for the verification / access check.
+            # Two concurrent verification pages overwrite each other's clearance
+            # cookies and cause an endless "please wait..." loop after captcha success.
+            needs_login = not self._check_sd_access(ctx)
 
             d, cookie_header = self._get_cookies_via_cdp(ctx)
             if d:
@@ -1476,13 +1467,250 @@ class ScienceDirectScraper:
 
     # ── Playwright-based PDF download (alternative method) ───────────────────
 
-    _STEALTH_SCRIPT = """
-        Object.defineProperty(navigator, 'webdriver', {get: () => undefined});
-        delete navigator.__proto__.webdriver;
-        window.chrome = window.chrome || { runtime: {} };
-        Object.defineProperty(navigator, 'plugins', {get: () => [1,2,3,4,5]});
-        Object.defineProperty(navigator, 'languages', {get: () => ['en-US','en','zh-CN']});
-    """
+    _STEALTH_SCRIPT = "/* no-op */"
+
+    @staticmethod
+    def _page_access_state(page):
+        """Classify a Playwright page: ok / challenge / blocked / login / unknown."""
+        try:
+            url = (page.url or "").lower()
+            title = ""
+            try:
+                title = page.title() or ""
+            except Exception:
+                pass
+            body = ""
+            try:
+                if page.query_selector("body"):
+                    body = page.inner_text("body")[:4000]
+            except Exception:
+                pass
+            text = f"{title}\n{body}".lower()
+            if "crasolve" in url or any(s in text for s in _CF_CHALLENGE_SIGNALS):
+                return "challenge"
+            if "there was a problem providing" in text or "access denied" in text:
+                return "blocked"
+            if "sciencedirect.com" not in url:
+                return "login"
+            if "sign in" in text and "remote access" not in text:
+                return "login"
+            if "/abs/" in url:
+                return "login"
+            return "ok"
+        except Exception:
+            return "unknown"
+
+    def _wait_manual_verification(self, page, context_label=""):
+        """Pause and let the user complete Cloudflare verification in Chrome (max 3 rounds)."""
+        for round_no in range(1, 4):
+            label = f" — {context_label}" if context_label else ""
+            print(f"\n  [LOCK] Cloudflare human verification detected (round {round_no}/3){label}")
+            print("  Please complete the verification MANUALLY in the opened Chrome window")
+            print("  (checkbox / image challenge / waiting for redirect).")
+            print("  After it passes, press Enter in the terminal to continue.")
+            print("  Non-interactive (AI tool): create the signal file as prompted below.")
+            _wait_for_user(
+                "  >>> After completing human verification, continue\n"
+                "  >>> Non-interactive mode: create %TEMP%\\scraper_continue.signal"
+            )
+            for _ in range(40):
+                state = self._page_access_state(page)
+                if state != "challenge":
+                    return state
+                time.sleep(0.5)
+        return "challenge"
+
+    def _open_article_for_pdf(self, page, article_url):
+        """Load an article page and wait for the View PDF button.
+
+        Returns (ok, reason). Uses domcontentloaded instead of networkidle so a
+        Cloudflare verification page cannot hang the navigation until timeout.
+        When verification appears, the user completes it manually in Chrome.
+        """
+        try:
+            page.goto(article_url, timeout=30000, wait_until="domcontentloaded")
+        except Exception as e:
+            return False, f"page load failed: {e}"
+
+        deadline = time.time() + 180
+        ok_since = None
+        while time.time() < deadline:
+            try:
+                if page.query_selector('a[href*="pdfft"]'):
+                    return True, ""
+            except Exception:
+                pass
+            state = self._page_access_state(page)
+            if state == "challenge":
+                ok_since = None
+                auto_until = time.time() + 5
+                passed = False
+                while time.time() < auto_until:
+                    time.sleep(0.5)
+                    try:
+                        if page.query_selector('a[href*="pdfft"]'):
+                            return True, ""
+                    except Exception:
+                        pass
+                    if self._page_access_state(page) != "challenge":
+                        passed = True
+                        break
+                if not passed:
+                    state = self._wait_manual_verification(page, article_url)
+                    if state == "challenge":
+                        return False, "human verification still failing after 3 rounds"
+                    if state == "blocked":
+                        return False, "blocked by bot detection (problem providing / access denied)"
+                    if state == "login":
+                        return False, "institutional login required (redirected to login or abstract only)"
+                continue
+            if state == "blocked":
+                return False, "blocked by bot detection (problem providing / access denied)"
+            if state == "login":
+                return False, "institutional login required (redirected to login or abstract only)"
+            if state == "ok":
+                if ok_since is None:
+                    ok_since = time.time()
+                elif time.time() - ok_since > 15:
+                    return False, "no PDF button (no access or non-Elsevier journal)"
+            else:
+                ok_since = None
+            time.sleep(0.5)
+        return False, "timed out waiting for the article page (no PDF button)"
+
+    def _fresh_cookie_header(self, ctx):
+        """Re-read cookies from the current Chrome context after verification."""
+        try:
+            cookies = ctx.cookies([
+                "https://www.sciencedirect.com",
+                "https://www.sciencedirectassets.com",
+                "https://pdf.sciencedirectassets.com",
+                "https://www.elsevier.com",
+            ])
+            return "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+        except Exception:
+            return ""
+
+    def _download_pdf_via_browser(self, page, ctx):
+        """Get the View PDF link, open it in a new tab and fetch the real PDF bytes in that tab.
+
+        Does not rely on curl_cffi: Cloudflare returns a verification HTML page to non-browser
+        requests (even with cookies and UA), while the verified browser can fetch the asset URL
+        from inside the PDF tab. Returns (bytes | None, note).
+        """
+        import base64
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        try:
+            href = page.eval_on_selector('a[href*="pdfft"]', 'el => el.href') or ""
+        except Exception:
+            href = ""
+        if not href:
+            return None, "View PDF link not found"
+
+        debug_base = f"http://127.0.0.1:{self.CHROME_DBG_PORT}"
+        tab_id = ""
+        try:
+            req = urllib.request.Request(
+                f"{debug_base}/json/new?{urllib.parse.quote(href, safe=':/?&=%')}",
+                method="PUT")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tab = _json.loads(r.read())
+            tab_id = tab.get("id") or ""
+        except Exception as e:
+            return None, f"cannot open PDF tab: {e}"
+        if not tab_id:
+            return None, "cannot create PDF tab"
+
+        try:
+            asset_url = ""
+            ws_url = ""
+            deadline = time.time() + 40
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{debug_base}/json", timeout=5) as r:
+                        targets = _json.loads(r.read())
+                except Exception:
+                    targets = []
+                for t in targets:
+                    if t.get("id") != tab_id:
+                        continue
+                    u = t.get("url") or ""
+                    if "sciencedirectassets.com" in u or u.lower().split("?")[0].endswith(".pdf"):
+                        asset_url = u
+                        ws_url = t.get("webSocketDebuggerUrl") or ""
+                    break
+                if asset_url:
+                    break
+                time.sleep(0.5)
+            if not asset_url:
+                return None, "PDF tab did not reach the PDF asset URL (verification/login blocked?)"
+
+            import websocket
+            ws = websocket.create_connection(ws_url, timeout=60, suppress_origin=True)
+            try:
+                expr = "(" + _PDF_FETCH_JS + ")()"
+                ws.send(_json.dumps({"id": 1, "method": "Runtime.evaluate",
+                                     "params": {"expression": expr, "awaitPromise": True,
+                                                "returnByValue": True}}))
+                resp = None
+                deadline = time.time() + 60
+                while time.time() < deadline:
+                    try:
+                        msg = _json.loads(ws.recv())
+                    except Exception:
+                        continue
+                    if msg.get("id") == 1:
+                        resp = msg
+                        break
+                val = ((resp or {}).get("result", {}).get("result", {}) or {}).get("value")
+                if isinstance(val, str) and val:
+                    try:
+                        val = _json.loads(val)
+                    except Exception:
+                        pass
+                data_obj = val if isinstance(val, dict) else {}
+                if (data_obj.get("ok") and data_obj.get("head") == [37, 80, 68, 70]
+                        and data_obj.get("b64")):
+                    data = base64.b64decode(data_obj["b64"])
+                    if data[:4] == b"%PDF" and len(data) > 10000:
+                        return data, f"fetched {len(data):,} bytes in browser"
+                    return None, f"browser returned an invalid PDF ({len(data)} bytes)"
+                return None, f"in-browser PDF fetch failed: {str(data_obj)[:120]}"
+            finally:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        finally:
+            try:
+                urllib.request.urlopen(f"{debug_base}/json/close/{tab_id}", timeout=10).read()
+            except Exception:
+                pass
+    def _open_pdf_for_manual_download(self, page):
+        """Open the paper's PDF page in a new tab and leave it open for manual download. Returns (ok, note)."""
+        import json as _json
+        import urllib.parse
+        import urllib.request
+        try:
+            href = page.eval_on_selector('a[href*="pdfft"]', 'el => el.href') or ""
+        except Exception:
+            href = ""
+        if not href:
+            return False, "View PDF link not found"
+        debug_base = f"http://127.0.0.1:{self.CHROME_DBG_PORT}"
+        try:
+            req = urllib.request.Request(
+                f"{debug_base}/json/new?{urllib.parse.quote(href, safe=':/?&=%')}",
+                method="PUT")
+            with urllib.request.urlopen(req, timeout=20) as r:
+                tab = _json.loads(r.read())
+            if tab.get("id"):
+                return True, "opened in a new tab for manual download"
+            return False, "cannot create tab"
+        except Exception as e:
+            return False, f"failed to open manual-download page: {e}"
 
     def _check_sd_access(self, ctx, test_pii=None):
         """
@@ -1496,17 +1724,20 @@ class ScienceDirectScraper:
                 url = f"{self.BASE_URL}/science/article/pii/{test_pii}"
             else:
                 url = self.BASE_URL
-            check_page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            try:
+                check_page.goto(url, timeout=25000, wait_until="domcontentloaded")
+            except Exception:
+                pass
             time.sleep(2)
-            current_url = check_page.url
-            if "sciencedirect.com" not in current_url:
-                return False
-            if test_pii and "/abs/" in current_url:
-                return False
-            body_text = check_page.inner_text("body")
-            if "Sign in" in body_text and "Remote access" not in body_text:
-                return False
-            return True
+            state = self._page_access_state(check_page)
+            for _ in range(10):
+                if state != "unknown":
+                    break
+                time.sleep(0.5)
+                state = self._page_access_state(check_page)
+            if state == "challenge":
+                state = self._wait_manual_verification(check_page, "access check")
+            return state == "ok"
         except Exception:
             return False
         finally:
@@ -1561,6 +1792,8 @@ class ScienceDirectScraper:
         os.makedirs(pdf_dir, exist_ok=True)
         total = len(results)
         success = skip = fail = existing = 0
+        manual = 0
+        manual_items = []
 
         print(f"\n[Chrome PDF Download]  {total} papers → {pdf_dir}")
 
@@ -1570,7 +1803,7 @@ class ScienceDirectScraper:
             chrome_proc = self._launch_chrome_with_debug()
             if not self._is_chrome_debug_ready():
                 print("\n[Error] Chrome debug port still unavailable.")
-                print(f"  Check log: {log_path}")
+                print(f"  Check log: {os.path.join(tempfile.gettempdir(), 'chrome_debug.log')}")
                 return
         else:
             print("  Chrome debug port detected ✓")
@@ -1642,118 +1875,136 @@ class ScienceDirectScraper:
 
                 article_url = f"{self.BASE_URL}/science/article/pii/{pii}"
 
-                # Strategy A: direct HTTP download via search result pdf_url
-                pdf_url_from_search = article.get("pdf_url", "")
+                # Up to 3 automatic attempts per paper (Strategy A counts as attempt 1); if all fail, open the PDF page for manual download and continue with the next paper
+                max_attempts = 3
+                attempts_done = 0
+                last_reason = ""
                 downloaded = False
+                page = None
 
+                # Attempt 1: Strategy A — direct HTTP download via search result pdf_url
+                pdf_url_from_search = article.get("pdf_url", "")
                 if pdf_url_from_search and "pdfft" in pdf_url_from_search:
+                    attempts_done = 1
                     try:
                         headers_a = dict(_DL_HEADERS)
                         headers_a["Referer"] = article_url
                         headers_a["sec-fetch-site"] = "same-origin"
                         resp = dl_session.get(
-                            pdf_url_from_search, headers=headers_a,
-                            allow_redirects=True, timeout=60,
+                            pdf_url_from_search,
+                            headers=headers_a,
+                            allow_redirects=True,
+                            timeout=60,
                         )
                         is_pdf, reason = _classify_pdf_response(resp)
                         if is_pdf:
                             with open(filepath, "wb") as f:
                                 f.write(resp.content)
                             size_kb = os.path.getsize(filepath) // 1024
-                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [direct]")
+                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [direct, attempt 1/{max_attempts}]")
                             success += 1
                             downloaded = True
                         else:
-                            print(f"  [{idx}/{total}] Strategy A failed ({reason}), trying Strategy B…")
+                            last_reason = reason
+                            print(f"  [{idx}/{total}] attempt 1/{max_attempts} direct failed ({reason}), trying in-browser fetch…")
                     except Exception as e:
-                        print(f"  [{idx}/{total}] Strategy A error ({e}), trying Strategy B…")
+                        last_reason = str(e)
+                        print(f"  [{idx}/{total}] attempt 1/{max_attempts} direct error ({e}), trying in-browser fetch…")
+
+                # Attempts 2-3 (or 1-3): Strategy B — fetch real PDF bytes in the browser
+                while not downloaded and attempts_done < max_attempts:
+                    attempts_done += 1
+                    try:
+                        if page is None or page.is_closed():
+                            page = ctx.new_page()
+                            page.add_init_script(self._STEALTH_SCRIPT)
+                            ok, reason = self._open_article_for_pdf(page, article_url)
+                            if not ok:
+                                last_reason = reason
+                                print(f"  [{idx}/{total}] attempt {attempts_done}/{max_attempts} failed: {reason}: {title_short[:40]}")
+                                try:
+                                    page.close()
+                                except Exception:
+                                    pass
+                                page = None
+                                if attempts_done < max_attempts:
+                                    time.sleep(2)
+                                continue
+
+                        pdf_bytes, note = self._download_pdf_via_browser(page, ctx)
+                        if pdf_bytes:
+                            with open(filepath, "wb") as f:
+                                f.write(pdf_bytes)
+                            size_kb = len(pdf_bytes) // 1024
+                            print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [in-browser, attempt {attempts_done}/{max_attempts}]")
+                            success += 1
+                            downloaded = True
+                            break
+                        last_reason = note
+                        print(f"  [{idx}/{total}] attempt {attempts_done}/{max_attempts} failed: {note}: {title_short[:35]}")
+                    except Exception as e:
+                        last_reason = str(e)
+                        print(f"  [{idx}/{total}] attempt {attempts_done}/{max_attempts} error: {title_short[:35]} ({e})")
+                        try:
+                            if page is not None:
+                                page.close()
+                        except Exception:
+                            pass
+                        page = None
+                    if attempts_done < max_attempts:
+                        time.sleep(2)
 
                 if downloaded:
+                    try:
+                        if page is not None:
+                            page.close()
+                    except Exception:
+                        pass
                     if idx < total:
                         time.sleep(random.uniform(3, 6))
                     continue
 
-                # Strategy B: CDP navigate + click View PDF → curl_cffi download
-                page = ctx.new_page()
+                # 3 automatic attempts failed: open the PDF page for manual download, then continue with the next paper (no blocking)
+                opened, open_note = False, last_reason
                 try:
-                    page.add_init_script(self._STEALTH_SCRIPT)
-                    page.goto(article_url, timeout=30000, wait_until="networkidle")
-                    time.sleep(1)
-
-                    try:
-                        page.wait_for_selector('a[href*="pdfft"]', timeout=8000)
-                    except Exception:
-                        page_text = ""
-                        try:
-                            page_text = page.inner_text("body")[:300]
-                        except Exception:
-                            pass
-                        if "problem providing" in page_text or "crasolve" in page.url:
-                            print(f"  [{idx}/{total}] ✗ Bot detection on article page")
-                            page.close()
-                            fail += 1
-                            continue
-                        print(f"  [{idx}/{total}] ✗ No PDF button (no access?): {title_short[:40]}")
-                        fail += 1
-                        page.close()
-                        continue
-
-                    pdf_assets_url = None
-                    try:
-                        with page.expect_popup(timeout=15000) as popup_info:
-                            page.click('a[href*="pdfft"]')
-                        popup = popup_info.value
-                        pdf_assets_url = popup.url
-                        popup.close()
-                    except Exception:
-                        try:
-                            pdf_assets_url = page.eval_on_selector(
-                                'a[href*="pdfft"]', 'el => el.href'
-                            )
-                        except Exception:
-                            pass
-                    page.close()
-
-                    if not pdf_assets_url:
-                        raise RuntimeError("Could not obtain PDF link")
-
-                    headers_b = dict(_DL_HEADERS)
-                    headers_b["Referer"] = article_url
-                    headers_b["sec-fetch-site"] = "cross-site"
-                    resp = dl_session.get(
-                        pdf_assets_url, headers=headers_b,
-                        allow_redirects=True, timeout=60,
-                    )
-                    is_pdf, reason = _classify_pdf_response(resp)
-                    if is_pdf:
-                        with open(filepath, "wb") as f:
-                            f.write(resp.content)
-                        size_kb = os.path.getsize(filepath) // 1024
-                        print(f"  [{idx}/{total}] ✓ {filename}  ({size_kb} KB)  [CDP+direct]")
-                        success += 1
-                    else:
-                        print(f"  [{idx}/{total}] ✗ {reason}: {title_short[:35]}")
-                        fail += 1
-
+                    if page is None or page.is_closed():
+                        page = ctx.new_page()
+                        page.add_init_script(self._STEALTH_SCRIPT)
+                        self._open_article_for_pdf(page, article_url)
+                    if page is not None and not page.is_closed():
+                        opened, open_note = self._open_pdf_for_manual_download(page)
                 except Exception as e:
-                    print(f"  [{idx}/{total}] ✗ Failed: {title_short[:40]}  ({e})")
-                    fail += 1
-                    try:
+                    opened, open_note = False, str(e)
+                try:
+                    if page is not None:
                         page.close()
-                    except Exception:
-                        pass
+                except Exception:
+                    pass
+                if opened:
+                    manual += 1
+                    manual_items.append((idx, filename, title_short))
+                    print(f"  [{idx}/{total}] ⚠ automatic download failed {max_attempts} times: {title_short[:40]}")
+                    print(f"             -> The paper's PDF page was opened in a new Chrome tab. Please download it manually and save it to: {pdf_dir}")
+                    print("             -> The script does NOT wait; continuing with the next paper...")
+                else:
+                    fail += 1
+                    print(f"  [{idx}/{total}] ✗ automatic download failed {max_attempts} times and could not open a manual-download page ({open_note}): {title_short[:35]}")
 
                 if idx < total:
-                    time.sleep(random.uniform(3, 6))
+                    time.sleep(random.uniform(2, 4))
 
-        print(f"\n[Done] Success: {success}  Existing: {existing}  Failed: {fail}  Skipped: {skip}")
+        print(f"\n[Done] Success: {success}  Existing: {existing}  Manual: {manual}  Failed: {fail}  Skipped: {skip}")
         if chrome_proc is not None:
             print(f"\n  Note: Debug Chrome is still running (PID {chrome_proc.pid})")
             if platform.system() == "Windows":
                 print("  To close it: taskkill /F /IM chrome.exe")
             else:
                 print("  To close it: pkill -f 'Google Chrome'")
-        return success + existing
+        if manual:
+            print(f"\n  Note: {manual} paper(s) need manual download (their PDF pages were opened in new Chrome tabs — please save them to {pdf_dir}):")
+            for i, fn, t in manual_items:
+                print(f"     [{i}/{total}] {t}  -> suggested filename: {fn}")
+        return success + existing + manual
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -1811,6 +2062,18 @@ def _prepare_debug_profile(profile_dir):
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             except Exception as e:
                 print(f"  [Warning] Could not sync {dname}: {e} (continuing)")
+                if "being used by another process" in str(e).lower() or "另一个程序正在使用" in str(e):
+                    print("  Hint: Chrome is running and locking the cookie database; "
+                          "close Chrome completely and retry, or the debug Chrome will have no login state.")
+
+    # Chrome stores cookie decryption keys in Local State under the User Data root.
+    # Copying only Default/ without Local State loses the copied login state.
+    local_state_src = os.path.join(os.path.dirname(default_profile), "Local State")
+    if os.path.exists(local_state_src):
+        try:
+            shutil.copy2(local_state_src, os.path.join(profile_dir, "Local State"))
+        except Exception as e:
+            print(f"  [Warning] Failed to copy Local State: {e} (login state may be lost)")
 
     for lock in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
         lf = os.path.join(profile_dir, lock)
@@ -1953,7 +2216,7 @@ def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
 
     Order (English version has no `download_pdfs` main method):
       ① download_pdfs_via_chrome  (Strategy A pdf_url direct + Strategy B CDP click)
-      ② cdp_download_pdfs         (pure CDP printToPDF; ensure logged-in debug Chrome)
+      ② cdp_download_pdfs         (pure CDP: fetch real bytes inside the PDF tab; ensure logged-in debug Chrome)
       ③ download_pdfs_devtools    (websocket-client response capture)
     Returns number of valid PDFs on disk (0 = no PDF, info table only).
     """
@@ -1970,7 +2233,7 @@ def _pdf_download_fallback(scraper, results, output_dir, table_saved=True):
     else:
         print("  - Skip ①: playwright not installed")
 
-    # ② Pure CDP printToPDF (needs cdp_scraper + logged-in debug Chrome)
+    # ② Pure CDP in-tab fetch (needs cdp_scraper + logged-in debug Chrome)
     if HAS_CDP:
         print("  Trying ② CDP PDF download…")
         try:
@@ -2346,6 +2609,17 @@ def interactive_mode():
 # CLI entry point
 # ──────────────────────────────────────────────────────────────────────────────
 
+def _print_manual_verification_notice():
+    """Remind before every run: human verification must be completed manually by the user."""
+    print("=" * 60)
+    print("  Before you start: ScienceDirect / INFORMS may show a Cloudflare human verification page")
+    print("  (e.g. 'Just a moment...', 'Verify you are human', a checkbox or an image challenge).")
+    print("  The script cannot pass it automatically - you must complete it yourself")
+    print("  in the opened Chrome window. Then press Enter in the terminal (or, in a non-interactive")
+    print("  environment, create the scraper_continue.signal file as prompted) to continue.")
+    print("=" * 60)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         description="ScienceDirect Paper Scraper v2.1 — TLS-first, auto-fallback CDP",
@@ -2363,7 +2637,7 @@ Examples:
 Fallback strategy:
   Cookies: browser_cookie3 from disk (preferred) → CDP real Chrome extraction (incl. session)
   Search:  curl_cffi TLS fingerprint (preferred) → CDP real Chrome (when JS Challenge blocks)
-  PDF:     Chrome download (Strategy A pdf_url direct first) → CDP printToPDF → DevTools capture → info table fallback
+  PDF:     Chrome download (Strategy A pdf_url direct first) → in-browser fetch of real PDF bytes → DevTools capture → info table fallback
   Output:  launch directory (default) → --output custom path (user-specified has highest priority)
   Network: interactive terminal asks the user first (auto-detect is only a default suggestion);
            non-interactive auto-detects VPN/proxy (preferred) → domestic direct
@@ -2408,6 +2682,7 @@ Fallback strategy:
 
 
 def main():
+    _print_manual_verification_notice()
     parser = build_parser()
     args = parser.parse_args()
 
