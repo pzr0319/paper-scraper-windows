@@ -2787,6 +2787,8 @@ def interactive_mode():
     print("=" * 60)
     print("  ScienceDirect 论文抓取工具 v2.1")
     print("=" * 60)
+    print("\n  欢迎使用交互式向导！我会一步一步问你几个问题，你不需要记命令参数。")
+    print("  如果某一项不确定，除标注 * 的必填项外，可直接按 Enter 使用默认值。\n")
 
     # ── 网络：先询问使用者（自动检测仅作默认建议）────────────────
     _select_network(ask=_ask_network_choice, ask_first=True)

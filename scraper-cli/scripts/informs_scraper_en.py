@@ -1572,6 +1572,8 @@ def _interactive_mode():
     print("=" * 60)
     print("  INFORMS PubsOnLine Paper Scraper v1.0")
     print("=" * 60)
+    print("\n  Welcome to the interactive wizard! I will ask you a few questions step by step;")
+    print("  you do not need to remember any command-line flags.")
     print()
     print("[What literature are you looking for?] Please answer the search requirements:")
     print("Search mode:")

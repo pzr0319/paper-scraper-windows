@@ -2492,6 +2492,9 @@ def interactive_mode():
     print("=" * 60)
     print("  ScienceDirect Paper Scraper v2.1")
     print("=" * 60)
+    print("\n  Welcome to the interactive wizard! I will ask you a few questions step by step;")
+    print("  you do not need to remember any command-line flags.")
+    print("  If unsure, press Enter to accept the default (fields marked * are required).\n")
 
     # ── Network: ask the user first (auto-detection is only a default suggestion) ──
     _select_network(ask=_ask_network_choice, ask_first=True)

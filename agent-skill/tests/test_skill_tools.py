@@ -488,3 +488,17 @@ class TestChallengeHandling(unittest.TestCase):
                      "informs_scraper.py", "informs_scraper_en.py"):
             src = (SCRIPTS_DIR / name).read_text(encoding="utf-8")
             self.assertIn("_input_required", src, name)
+
+    def test_beginner_onboarding_guidance(self):
+        skill = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for kw in ("新手 / 初次使用引导", "分 2~3 轮", "不要静默替对方决定",
+                   "执行前复述确认", "用大白话解释原因"):
+            self.assertIn(kw, skill)
+        prompt = (REPO_ROOT / "PROMPT_TEMPLATE.md").read_text(encoding="utf-8")
+        self.assertIn("一步一步耐心引导", prompt)
+        self.assertIn("小白 / 首次使用引导提示词", prompt)
+        for name, mark in (("sd_scraper.py", "欢迎使用交互式向导"),
+                           ("sd_scraper_en.py", "Welcome to the interactive wizard"),
+                           ("informs_scraper.py", "欢迎使用交互式向导"),
+                           ("informs_scraper_en.py", "Welcome to the interactive wizard")):
+            self.assertIn(mark, (SCRIPTS_DIR / name).read_text(encoding="utf-8"), name)

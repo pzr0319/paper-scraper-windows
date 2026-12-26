@@ -1637,6 +1637,7 @@ def _interactive_mode():
     print("=" * 60)
     print("  INFORMS PubsOnLine 论文抓取工具 v1.0")
     print("=" * 60)
+    print("\n  欢迎使用交互式向导！我会一步一步问你几个问题，你不需要记命令参数。")
     print()
     print("【你想查找什么文献？】请回答以下检索要求：")
     print("搜索模式：")

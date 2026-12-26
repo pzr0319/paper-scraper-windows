@@ -61,7 +61,8 @@ Copy-Item -Recurse .\paper-scraper-windows\agent-skill "$HOME\.claude\skills\pap
 
 > 新安装的 Skill 需要重启 Claude Code 会话后才会被发现。也可以直接复制本目录到 `%USERPROFILE%\.claude\skills\paper-scraper`。
 
-> 下载与使用的提示词模板见 [`PROMPT_TEMPLATE.md`](PROMPT_TEMPLATE.md)。
+> 第一次使用或不太熟悉？对 AI 说「我是第一次使用，请一步一步引导我」，Skill 会按「新手 / 初次使用引导」耐心解释每一步（详见 `SKILL.md`）。
+> 下载与使用的提示词模板见 [`PROMPT_TEMPLATE.md`](PROMPT_TEMPLATE.md)（含小白首次使用引导模板）。
 
 ### 工作流程
 
